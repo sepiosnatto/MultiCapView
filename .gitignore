@@ -1,0 +1,41 @@
+# Visual Studio / MSBuild
+.vs/
+*.user
+*.suo
+*.sln
+*.vcxproj
+*.vcxproj.*
+*.VC.db
+*.VC.VC.opendb
+
+# CMake ビルドツリー
+build/
+out/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+CMakeUserPresets.json
+
+# 生成物
+x64/
+x86/
+Debug/
+Release/
+RelWithDebInfo/
+MinSizeRel/
+*.exe
+*.dll
+*.lib
+*.exp
+*.obj
+*.pdb
+*.ilk
+*.iobj
+*.ipdb
+*.log
+*.tlog
+*.lastbuildstate
+
+# エディタ
+*.swp
+

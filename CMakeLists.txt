@@ -1,0 +1,55 @@
+cmake_minimum_required(VERSION 3.20)
+
+project(MultiCapView VERSION 0.1.0 LANGUAGES CXX)
+
+if(NOT WIN32)
+    message(FATAL_ERROR "MultiCapView は Windows 専用です（Windows.Graphics.Capture / Direct3D 11 を使用）。")
+endif()
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+add_executable(MultiCapView WIN32
+    src/main.cpp
+    src/App.cpp
+    src/Renderer.cpp
+    src/CaptureSource.cpp
+    src/WindowPicker.cpp
+)
+
+target_compile_features(MultiCapView PRIVATE cxx_std_20)
+
+target_compile_definitions(MultiCapView PRIVATE
+    UNICODE
+    _UNICODE
+    WIN32_LEAN_AND_MEAN
+    NOMINMAX
+    WINVER=0x0A00
+    _WIN32_WINNT=0x0A00
+)
+
+if(MSVC)
+    # ソースは UTF-8（日本語のメニュー文字列）で保存している
+    target_compile_options(MultiCapView PRIVATE /utf-8 /W4 /EHsc)
+endif()
+
+# Windows 10/11 標準 SDK のライブラリのみ。外部パッケージ（vcpkg / FetchContent）は使わない。
+target_link_libraries(MultiCapView PRIVATE
+    d3d11
+    dxgi
+    d3dcompiler
+    windowsapp
+    dwmapi
+    user32
+    gdi32
+    ole32
+    shell32
+)
+
+set_target_properties(MultiCapView PROPERTIES
+    OUTPUT_NAME "MultiCapView"
+)
+
+# Visual Studio で「フォルダーを開く」したときに起動ターゲットになる
+set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT MultiCapView)
