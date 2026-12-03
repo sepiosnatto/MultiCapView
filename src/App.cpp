@@ -2,7 +2,6 @@
 #include "App.h"
 #include "WindowPicker.h"
 
-#include <cstdio>
 #include <windowsx.h>
 
 namespace mcv {
@@ -30,8 +29,12 @@ void DrawRectOutline(Renderer& renderer, RectF const& box, float const color[4])
 }
 
 void ShowCaptureError(HWND owner, WindowEntry const& entry, winrt::hresult_error const& error) {
-    wchar_t code[32]{};
-    swprintf_s(code, L"0x%08X", static_cast<unsigned int>(error.code().value));
+    const unsigned int codeValue = static_cast<unsigned int>(error.code().value);
+    const wchar_t digits[] = L"0123456789ABCDEF";
+    std::wstring code = L"0x";
+    for (int shift = 28; shift >= 0; shift -= 4) {
+        code.push_back(digits[(codeValue >> shift) & 0xFu]);
+    }
 
     std::wstring message = L"「";
     message += entry.title;

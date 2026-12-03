@@ -32,11 +32,11 @@ std::wstring GetProcessName(DWORD processId) {
 }
 
 bool IsShellWindow(wchar_t const* className) {
-    return wcscmp(className, L"Progman") == 0 ||
-           wcscmp(className, L"WorkerW") == 0 ||
-           wcscmp(className, L"Shell_TrayWnd") == 0 ||
-           wcscmp(className, L"Shell_SecondaryTrayWnd") == 0 ||
-           wcscmp(className, L"Windows.UI.Core.CoreWindow") == 0;
+    return lstrcmpW(className, L"Progman") == 0 ||
+           lstrcmpW(className, L"WorkerW") == 0 ||
+           lstrcmpW(className, L"Shell_TrayWnd") == 0 ||
+           lstrcmpW(className, L"Shell_SecondaryTrayWnd") == 0 ||
+           lstrcmpW(className, L"Windows.UI.Core.CoreWindow") == 0;
 }
 
 BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam) {
