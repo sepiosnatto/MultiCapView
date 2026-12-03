@@ -36,7 +36,8 @@
 ### 必要なもの
 
 - Visual Studio 2022 / 2026（**C++ によるデスクトップ開発**ワークロード）
-- Windows 10 SDK **10.0.22621 以降**（`IsBorderRequired` を使用。それ以前の SDK では該当の 2 行を消せばビルドできます）
+- Windows 10 SDK **10.0.22621 以降**（キャプチャ枠を消す `IsBorderRequired` を使用。
+  それ以前の SDK なら、`src/CaptureSource.cpp` の `IsPropertyPresent` で囲んだブロックを削除すればビルドできます）
 - CMake 3.20 以降（Visual Studio 同梱のもので OK）
 
 ### Visual Studio で開く（おすすめ）
