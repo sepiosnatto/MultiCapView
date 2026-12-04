@@ -5,6 +5,8 @@
 #include "Renderer.h"
 #include "ICaptureSource.h"
 #include "AudioMixer.h"
+#include "WindowPicker.h"
+#include "VideoDeviceSource.h"
 
 namespace mcv {
 
@@ -27,12 +29,19 @@ private:
         Crop,
     };
 
+    // ソースの取り込み元の種類（ソースプロパティの「種別」）
+    enum class SourceKind {
+        Window,
+        CaptureDevice,
+    };
+
     struct SourceItem {
         // ウィンドウ（CaptureSource）とキャプチャデバイス（VideoDeviceSource）を
         // 同じように扱うための共通インターフェース。
         std::unique_ptr<ICaptureSource> capture;
 
         // キャンバスに対する正規化座標（0.0 - 1.0）。ウィンドウをリサイズしても配置が保たれる。
+        // 1.0 を超える・負になることもある（キャンバスからはみ出した配置）。
         float x = 0.05f;
         float y = 0.05f;
         float w = 0.40f;
@@ -43,6 +52,14 @@ private:
         float cropTop = 0.0f;
         float cropRight = 1.0f;
         float cropBottom = 1.0f;
+
+        // 「キャンバスに合わせる」で MCV のクライアント領域いっぱいに広げているか。
+        // 広げる前の位置・サイズを覚えておき、もう一度選ぶと元に戻す（トグル）。
+        bool canvasFit = false;
+        float restoreX = 0.05f;
+        float restoreY = 0.05f;
+        float restoreW = 0.40f;
+        float restoreH = 0.40f;
 
         // 音声（WASAPI プロセスループバック / 録音デバイス）。audioId は AudioMixer が返す ID。
         bool audioEnabled = false;
@@ -98,6 +115,88 @@ private:
     void HandleSourceCommand(int index, UINT commandId);
     void PlaceNewSource(SourceItem& item);
     void ResetDrag();
+    // 位置・サイズ・トリミング・音量を別の SourceItem へ引き継ぐ（差し替え用）。
+    static void CopySourceLayout(SourceItem const& from, SourceItem& to);
+
+    // ソースの生成（キャプチャ開始まで）。失敗したらエラーを出して false を返す。
+    bool CreateWindowSourceItem(SourceItem& item, WindowEntry const& entry);
+    bool CreateDeviceSourceItem(
+        SourceItem& item,
+        VideoDeviceEntry const& entry,
+        std::wstring const& audioDeviceId,
+        std::wstring const& audioDeviceName,
+        bool audioEnabled);
+
+    // ------------------------------------------------------------------
+    // ソースプロパティ（「ソース追加...」と右クリックの「ソースプロパティ...」で共通）
+    // ------------------------------------------------------------------
+    // ダイアログの入力をまとめたもの。
+    struct SourceSettings {
+        SourceKind kind = SourceKind::Window;
+        HWND window = nullptr;
+        std::wstring windowTitle;
+        std::wstring devicePath;
+        std::wstring deviceName;
+        bool audioEnabled = false;
+        std::wstring audioDeviceId;
+        std::wstring audioDeviceName;
+    };
+
+    struct SourcePropertiesWindow {
+        HWND hwnd = nullptr;
+        HWND windowRadio = nullptr;
+        HWND deviceRadio = nullptr;
+        HWND kindLabel = nullptr;
+        HWND targetLabel = nullptr;
+        HWND targetCombo = nullptr;
+        HWND audioLabel = nullptr;
+        HWND audioCombo = nullptr;
+        HWND audioCheck = nullptr;
+        HWND hintLabel = nullptr;
+        HWND bringFrontButton = nullptr;
+        HWND sendBackButton = nullptr;
+        HWND okButton = nullptr;
+        HWND cancelButton = nullptr;
+
+        // 編集しているソース（m_sources の添え字）。-1 なら新規追加。
+        int sourceIndex = -1;
+
+        bool windowMode = true;           // 「種別」ラジオの状態
+        bool audioChosenManually = false; // 音声デバイスをユーザーが選んだか（自動ペアリングを止める）
+        bool populating = false;          // 一覧の入れ替え中（通知で処理しない）
+
+        std::vector<WindowEntry> windows;
+        std::vector<VideoDeviceEntry> devices;
+        std::vector<AudioInputDeviceEntry> audioDevices;
+    };
+
+    // index < 0 なら新規追加の画面を開く。
+    void ShowSourceProperties(int index);
+    void CloseSourcePropertiesWindow();
+    void LayoutSourcePropertiesWindow(int clientWidth, int clientHeight);
+    void PopulateSourcePropertiesTargets();
+    void PopulateSourcePropertiesAudio();
+    void UpdateSourcePropertiesState();
+    void UpdateSourcePropertiesHint();
+    bool SelectSourcePropertiesAudioDevice(std::wstring const& deviceId);
+    void AutoPairSourcePropertiesAudio();
+    bool ReadSourceSettings(SourceSettings& settings) const;
+    // 設定を適用する（index < 0 なら新しく追加）。失敗したら false。
+    bool ApplySourceSettings(int index, SourceSettings const& settings);
+    void ApplySourcePropertiesAndClose();
+    static LRESULT CALLBACK StaticSourcePropertiesWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
+    LRESULT SourcePropertiesWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
+
+    // 「キャンバスに合わせる」（MCV のクライアント領域いっぱいにアスペクト比を保って広げる）
+    void ToggleSourceCanvasFit(int index);
+    void FitSourceToCanvas(int index);
+    void RefitSourcesToCanvas();
+
+    // ウィンドウの全画面表示（ディスプレイ全体。ソースの「キャンバスに合わせる」とは別）
+    void ToggleWindowFullscreen();
+    void EnterWindowFullscreen();
+    void ExitWindowFullscreen();
+    void UpdateFullscreenMenuCheck();
 
     // 音声
     void ToggleSourceAudio(int index);
@@ -141,6 +240,11 @@ private:
     void ApplyCropDrag(POINT const& point);
     void UpdateCursor(POINT const& point);
 
+    // スナップ（吸着）用: キャンバスの四辺と他のソースの四辺の位置（正規化）。
+    void CollectSnapEdges(int excludeIndex, std::vector<float>& xs, std::vector<float>& ys) const;
+    // 吸着の許容距離（ピクセル・DPI スケール済み）。
+    float SnapTolerancePixels() const;
+
     void UpdateTitle();
     void AdjustSelectionAfterRemoval(size_t removedIndex);
 
@@ -178,9 +282,19 @@ private:
 
     // メニューバーの「表示 → スケーリング品質」（チェックマークの更新に使う）
     HMENU m_scaleMenu = nullptr;
+    HMENU m_viewMenu = nullptr;
 
     // ソースの音量スライダーの窓（開いていなければ hwnd が nullptr）
     VolumeWindow m_volumeWindow;
+
+    // ソースプロパティの窓（開いていなければ hwnd が nullptr）
+    SourcePropertiesWindow m_sourceProperties;
+
+    // ウィンドウの全画面表示の状態（戻すための元の配置・スタイル・メニュー）
+    bool m_fullscreen = false;
+    WINDOWPLACEMENT m_fullscreenPlacement{};
+    LONG_PTR m_fullscreenStyle = 0;
+    HMENU m_fullscreenMenu = nullptr;
 };
 
 } // namespace mcv
