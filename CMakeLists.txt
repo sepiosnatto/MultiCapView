@@ -19,6 +19,18 @@ add_executable(MultiCapView WIN32
     src/VideoDeviceSource.cpp
     src/AudioMixer.cpp
     src/WindowPicker.cpp
+    # Dear ImGui v1.93.1（ソース取り込み。右クリックメニューの表示に使う）
+    third_party/imgui/imgui.cpp
+    third_party/imgui/imgui_draw.cpp
+    third_party/imgui/imgui_tables.cpp
+    third_party/imgui/imgui_widgets.cpp
+    third_party/imgui/backends/imgui_impl_win32.cpp
+    third_party/imgui/backends/imgui_impl_dx11.cpp
+)
+
+target_include_directories(MultiCapView PRIVATE
+    third_party/imgui
+    third_party/imgui/backends
 )
 
 target_compile_features(MultiCapView PRIVATE cxx_std_20)

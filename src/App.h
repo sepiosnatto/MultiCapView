@@ -153,8 +153,6 @@ private:
         HWND audioCombo = nullptr;
         HWND audioCheck = nullptr;
         HWND hintLabel = nullptr;
-        HWND bringFrontButton = nullptr;
-        HWND sendBackButton = nullptr;
         HWND okButton = nullptr;
         HWND cancelButton = nullptr;
 
@@ -228,8 +226,18 @@ private:
 
     // トリミング
     void ResetSourceCrop(int index);
+    // 重なり順（m_sources の配列順。後ろほど手前）。MoveSourceTo が本体で、
+    // 選択・音量窓・プロパティ画面が持つ添え字も一緒に付け替える。
+    void MoveSourceTo(int index, int target);
     void BringSourceToFront(int index);
     void SendSourceToBack(int index);
+    void MoveSourceUp(int index);   // 手前へ 1 つ
+    void MoveSourceDown(int index); // 奥へ 1 つ
+
+    // ImGui（右クリックメニューの表示。ポップアップが開いている間だけフレームを回す）
+    bool InitImGui();
+    void ShutdownImGui();
+    void BuildContextMenuPopup();
     float EffectiveAspect(SourceItem const& item) const;
 
     int HitTest(POINT const& point) const;
@@ -289,6 +297,14 @@ private:
 
     // ソースプロパティの窓（開いていなければ hwnd が nullptr）
     SourcePropertiesWindow m_sourceProperties;
+
+    // ImGui の右クリックメニュー（要求があった／開いている間だけ ImGui フレームを回す）
+    bool m_imguiReady = false;
+    bool m_contextMenuRequested = false;
+    bool m_contextMenuOpen = false;
+    int m_contextMenuIndex = -1;   // 対象ソース（-1 はキャンバスのメニュー）
+    int m_contextMenuCount = 0;    // 要求時点のソース数（開いている間に構成が変わったら閉じる）
+    POINT m_contextMenuPoint{};    // 開く位置（クライアント座標）
 
     // ウィンドウの全画面表示の状態（戻すための元の配置・スタイル・メニュー）
     bool m_fullscreen = false;

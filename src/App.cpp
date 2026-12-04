@@ -7,6 +7,10 @@
 #include <commctrl.h> // TRACKBAR_CLASSW（音量スライダー）
 #include <windowsx.h>
 
+#include "imgui.h"
+#include "imgui_impl_dx11.h"
+#include "imgui_impl_win32.h"
+
 namespace mcv {
 
 namespace {
@@ -26,6 +30,10 @@ constexpr UINT kCommandResetCrop = 1102;
 constexpr UINT kCommandRemoveSource = 1105;
 constexpr UINT kCommandSourceVolume = 1106; // 「ボリューム...」
 constexpr UINT kCommandFitCanvas = 1107;    // 「キャンバスに合わせる」（トグル）
+constexpr UINT kCommandSourceFront = 1108;  // 「順序 → 最前面へ」
+constexpr UINT kCommandSourceUp = 1109;     // 「順序 → 一つ上へ」
+constexpr UINT kCommandSourceDown = 1110;   // 「順序 → 一つ下へ」
+constexpr UINT kCommandSourceBack = 1111;   // 「順序 → 最背面へ」
 // 音量スライダーの窓の中のコントロール
 constexpr int kVolumeTrackbarId = 1200;
 constexpr int kVolumeValueLabelId = 1201;
@@ -38,8 +46,6 @@ constexpr int kSourceDeviceRadioId = 1501;
 constexpr int kSourceTargetComboId = 1502;
 constexpr int kSourceAudioComboId = 1503;
 constexpr int kSourceAudioCheckId = 1504;
-constexpr int kSourceBringFrontButtonId = 1505;
-constexpr int kSourceSendBackButtonId = 1506;
 // スケーリングの補間モード（5 種類・連番で CheckMenuRadioItem に使う）
 constexpr UINT kCommandScaleNearest = 1201;
 constexpr UINT kCommandScaleBilinear = 1202;
@@ -286,6 +292,7 @@ void ShowCaptureError(HWND owner, WindowEntry const& entry, winrt::hresult_error
 } // namespace
 
 App::~App() {
+    ShutdownImGui();
     m_sources.clear();
 }
 
@@ -470,6 +477,12 @@ bool App::OnCreate() {
         return false;
     }
 
+    // ImGui（右クリックメニュー用）。失敗しても本体は止めない
+    // （その場合は右クリックメニューが出なくなるだけ）。
+    if (!InitImGui()) {
+        OutputDebugStringW(L"[MCV] ImGui の初期化に失敗しました。\n");
+    }
+
     BOOL darkTitleBar = TRUE;
     DwmSetWindowAttribute(m_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkTitleBar, sizeof(darkTitleBar));
 
@@ -487,6 +500,12 @@ bool App::OnCreate() {
 }
 
 LRESULT App::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    // ImGui のポップアップが出ている間は、先に ImGui へ入力を渡す。
+    if (m_imguiReady && (m_contextMenuRequested || m_contextMenuOpen) &&
+        ImGui_ImplWin32_WndProcHandler(hwnd, message, wParam, lParam)) {
+        return true;
+    }
+
     switch (message) {
     case WM_CREATE:
         return OnCreate() ? 0 : -1;
@@ -734,6 +753,17 @@ void App::Render() {
                 MakeRect(box.right - inset - dotSize, box.top + inset, box.right - inset, box.top + inset + dotSize),
                 active ? audioOnColor : audioLostColor);
         }
+    }
+
+    // ImGui の右クリックメニュー（要求がある／開いている間だけフレームを回す。
+    // 映像の合成が終わった後に、同じバックバッファへ描いて同じ Present で出す）。
+    if (m_imguiReady && (m_contextMenuRequested || m_contextMenuOpen)) {
+        ImGui_ImplDX11_NewFrame();
+        ImGui_ImplWin32_NewFrame();
+        ImGui::NewFrame();
+        BuildContextMenuPopup();
+        ImGui::Render();
+        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
     }
 
     const HRESULT presentResult = m_renderer.EndFrame();
@@ -1032,30 +1062,191 @@ void App::PlaceNewSource(SourceItem& item) {
     item.y = (std::min)(0.10f + step * static_cast<float>(slot), 1.0f - item.h);
 }
 
-void App::ShowCanvasContextMenu(POINT const& point) {
-    // 何もないところの右クリックは「ソース追加...」だけ（スケーリング品質などはメニューバーに集約）。
-    HMENU menu = CreatePopupMenu();
-    if (!menu) {
+// ---------------------------------------------------------------------------
+// ImGui（右クリックメニュー）
+// ---------------------------------------------------------------------------
+
+bool App::InitImGui() {
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+
+    // フォント: Segoe UI を土台に、日本語フォントをマージする
+    // （ImGui の標準フォントには日本語が無いため。探索順は qBlank-ja と同じ）。
+    const UINT dpi = GetDpiForWindow(m_hwnd);
+    const float dpiScale = (dpi > 0) ? static_cast<float>(dpi) / 96.0f : 1.0f;
+    const float fontSize = 17.0f * dpiScale;
+
+    ImFontGlyphRangesBuilder rangeBuilder;
+    rangeBuilder.AddRanges(io.Fonts->GetGlyphRangesJapanese());
+    rangeBuilder.AddText("↑↓←→");
+    static ImVector<ImWchar> glyphRanges;
+    rangeBuilder.BuildRanges(&glyphRanges);
+
+    if (io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", fontSize) == nullptr) {
+        io.Fonts->AddFontDefault();
+    }
+    constexpr wchar_t const* kJapaneseFontFiles[] = {
+        L"C:\\Windows\\Fonts\\YuGothM.ttc",
+        L"C:\\Windows\\Fonts\\YuGothR.ttc",
+        L"C:\\Windows\\Fonts\\meiryo.ttc",
+        L"C:\\Windows\\Fonts\\msgothic.ttc",
+    };
+    for (wchar_t const* fontFile : kJapaneseFontFiles) {
+        if (GetFileAttributesW(fontFile) == INVALID_FILE_ATTRIBUTES) {
+            continue;
+        }
+        char fontPathUtf8[MAX_PATH * 3]{};
+        if (WideCharToMultiByte(
+                CP_UTF8, 0, fontFile, -1, fontPathUtf8, static_cast<int>(sizeof(fontPathUtf8)), nullptr, nullptr) <= 0) {
+            continue;
+        }
+        ImFontConfig mergeConfig{};
+        mergeConfig.MergeMode = true;
+        if (io.Fonts->AddFontFromFileTTF(fontPathUtf8, fontSize, &mergeConfig, glyphRanges.Data) != nullptr) {
+            break;
+        }
+    }
+
+    // スタイル: ダークを土台に、キャンバスの選択枠と同じ青へ寄せる。
+    ImGui::StyleColorsDark();
+    ImGuiStyle& style = ImGui::GetStyle();
+    style.WindowRounding = 4.0f;
+    style.PopupRounding = 4.0f;
+    style.FrameRounding = 3.0f;
+    style.WindowPadding = ImVec2(10.0f, 8.0f);
+    style.ItemSpacing = ImVec2(8.0f, 5.0f);
+    style.Colors[ImGuiCol_PopupBg] = ImVec4(0.10f, 0.11f, 0.13f, 1.0f);
+    style.Colors[ImGuiCol_Header] = ImVec4(0.26f, 0.60f, 1.00f, 0.45f);
+    style.Colors[ImGuiCol_HeaderHovered] = ImVec4(0.26f, 0.60f, 1.00f, 0.65f);
+    style.Colors[ImGuiCol_HeaderActive] = ImVec4(0.26f, 0.60f, 1.00f, 0.85f);
+    if (dpiScale != 1.0f) {
+        style.ScaleAllSizes(dpiScale);
+    }
+
+    if (!ImGui_ImplWin32_Init(m_hwnd)) {
+        ImGui::DestroyContext();
+        return false;
+    }
+    if (!ImGui_ImplDX11_Init(m_renderer.Device(), m_renderer.Context())) {
+        ImGui_ImplWin32_Shutdown();
+        ImGui::DestroyContext();
+        return false;
+    }
+    m_imguiReady = true;
+    return true;
+}
+
+void App::ShutdownImGui() {
+    if (!m_imguiReady) {
         return;
     }
-    AppendMenuW(menu, MF_STRING, kCommandAddSourceDialog, L"ソース追加...");
+    ImGui_ImplDX11_Shutdown();
+    ImGui_ImplWin32_Shutdown();
+    ImGui::DestroyContext();
+    m_imguiReady = false;
+}
 
-    POINT screenPoint = point;
-    ClientToScreen(m_hwnd, &screenPoint);
+// 右クリックメニューを ImGui のポップアップで出す。
+// OnRightButtonUp が覚えた要求を、描画フレームの中で開く（同期的には出さない）。
+void App::BuildContextMenuPopup() {
+    constexpr char const* kPopupId = "##ContextMenu";
 
-    const UINT command = TrackPopupMenuEx(
-        menu,
-        TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
-        screenPoint.x,
-        screenPoint.y,
-        m_hwnd,
-        nullptr);
-
-    DestroyMenu(menu);
-
-    if (command != 0) {
-        OnCommand(command);
+    if (m_contextMenuRequested) {
+        m_contextMenuRequested = false;
+        m_contextMenuOpen = true;
+        ImGui::SetNextWindowPos(ImVec2(
+            static_cast<float>(m_contextMenuPoint.x),
+            static_cast<float>(m_contextMenuPoint.y)));
+        ImGui::OpenPopup(kPopupId);
     }
+
+    if (!ImGui::BeginPopup(kPopupId)) {
+        m_contextMenuOpen = false;
+        return;
+    }
+
+    if (m_contextMenuIndex < 0) {
+        // 何もないところの右クリックは「ソース追加...」だけ
+        // （スケーリング品質などはメニューバーに集約）。
+        if (ImGui::MenuItem("ソース追加...")) {
+            OnCommand(kCommandAddSourceDialog);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+        return;
+    }
+
+    const int index = m_contextMenuIndex;
+    if (static_cast<size_t>(index) >= m_sources.size() ||
+        static_cast<int>(m_sources.size()) != m_contextMenuCount) {
+        // 開いている間にソースの構成が変わったら、対象がずれる前に閉じる。
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+    }
+
+    SourceItem const& item = m_sources[static_cast<size_t>(index)];
+    const bool canvasFit = item.canvasFit;
+    const bool hasCrop = item.HasCrop();
+    const bool isFront = static_cast<size_t>(index) + 1 >= m_sources.size();
+    const bool isBack = index <= 0;
+
+    if (ImGui::MenuItem("ソースプロパティ...")) {
+        HandleSourceCommand(index, kCommandSourceProperties);
+        ImGui::CloseCurrentPopup();
+    }
+    if (ImGui::MenuItem("ボリューム...")) {
+        HandleSourceCommand(index, kCommandSourceVolume);
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::Separator();
+    if (ImGui::BeginMenu("順序")) {
+        if (ImGui::MenuItem("最前面へ", nullptr, false, !isFront)) {
+            HandleSourceCommand(index, kCommandSourceFront);
+            ImGui::CloseCurrentPopup();
+        }
+        if (ImGui::MenuItem("一つ上へ", "Ctrl+↑", false, !isFront)) {
+            HandleSourceCommand(index, kCommandSourceUp);
+            ImGui::CloseCurrentPopup();
+        }
+        if (ImGui::MenuItem("一つ下へ", "Ctrl+↓", false, !isBack)) {
+            HandleSourceCommand(index, kCommandSourceDown);
+            ImGui::CloseCurrentPopup();
+        }
+        if (ImGui::MenuItem("最背面へ", nullptr, false, !isBack)) {
+            HandleSourceCommand(index, kCommandSourceBack);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndMenu();
+    }
+    ImGui::Separator();
+    if (ImGui::MenuItem("キャンバスに合わせる", nullptr, canvasFit)) {
+        HandleSourceCommand(index, kCommandFitCanvas);
+        ImGui::CloseCurrentPopup();
+    }
+    if (ImGui::MenuItem("トリミングをリセット", nullptr, false, hasCrop)) {
+        HandleSourceCommand(index, kCommandResetCrop);
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::Separator();
+    if (ImGui::MenuItem("このソースを削除", "Del")) {
+        HandleSourceCommand(index, kCommandRemoveSource);
+        ImGui::CloseCurrentPopup();
+    }
+
+    ImGui::EndPopup();
+}
+
+void App::ShowCanvasContextMenu(POINT const& point) {
+    if (!m_imguiReady) {
+        return;
+    }
+    m_contextMenuIndex = -1;
+    m_contextMenuCount = static_cast<int>(m_sources.size());
+    m_contextMenuPoint = point;
+    m_contextMenuRequested = true;
 }
 
 void App::OnCommand(UINT commandId) {
@@ -1104,6 +1295,12 @@ void App::OnCommand(UINT commandId) {
 }
 
 void App::OnKeyDown(WPARAM key) {
+    // ImGui のメニューが開いている間は、キー（矢印・Enter・Esc）はメニュー側のもの。
+    // 裏で Delete や Ctrl+↑ が効いてしまわないようにする。
+    if (m_contextMenuOpen) {
+        return;
+    }
+
     const bool controlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     const bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
 
@@ -1113,6 +1310,17 @@ void App::OnKeyDown(WPARAM key) {
             AddCaptureDevice();
         } else {
             AddSource();
+        }
+        return;
+    }
+    if (controlDown && (key == VK_UP || key == VK_DOWN)) {
+        // 選択中のソースの重なり順を 1 つ動かす（右クリックの「順序」と同じ）。
+        if (m_selectedIndex >= 0) {
+            if (key == VK_UP) {
+                MoveSourceUp(m_selectedIndex);
+            } else {
+                MoveSourceDown(m_selectedIndex);
+            }
         }
         return;
     }
@@ -1145,6 +1353,11 @@ void App::OnKeyDown(WPARAM key) {
 }
 
 void App::OnMouseMove(POINT const& point) {
+    // ImGui のポップアップの上では、ホバーやカーソル形状をキャンバス側で変えない。
+    if (m_contextMenuOpen && ImGui::GetIO().WantCaptureMouse) {
+        return;
+    }
+
     if (!m_trackingMouseLeave) {
         TRACKMOUSEEVENT track{};
         track.cbSize = sizeof(track);
@@ -1172,6 +1385,11 @@ void App::OnMouseLeave() {
 }
 
 void App::OnLeftButtonDown(POINT const& point) {
+    // ImGui のポップアップの上のクリックは、キャンバスの操作にしない。
+    if (m_contextMenuOpen && ImGui::GetIO().WantCaptureMouse) {
+        return;
+    }
+
     SetFocus(m_hwnd);
 
     const int hit = HitTest(point);
@@ -1229,9 +1447,17 @@ void App::OnLeftButtonUp(POINT const&) {
 }
 
 void App::OnRightButtonUp(POINT const& point) {
+    // ドラッグ中にメニューを開くと状態が競合するので、ドラッグはここで打ち切る。
+    if (m_dragIndex >= 0) {
+        ResetDrag();
+        if (GetCapture() == m_hwnd) {
+            ReleaseCapture();
+        }
+    }
+
     const int hit = HitTest(point);
     if (hit >= 0) {
-        // ソースの上では「音声」「トリミング」「最前面 / 最背面」「削除」のメニュー
+        // ソースの上では「プロパティ」「音声」「順序」「トリミング」「削除」のメニュー
         ShowSourceContextMenu(hit, point);
         return;
     }
@@ -1571,46 +1797,16 @@ void App::ShowSourceContextMenu(int index, POINT const& point) {
     if (index < 0 || static_cast<size_t>(index) >= m_sources.size()) {
         return;
     }
-    SourceItem const& item = m_sources[static_cast<size_t>(index)];
     m_selectedIndex = index;
 
-    HMENU menu = CreatePopupMenu();
-    if (!menu) {
+    if (!m_imguiReady) {
         return;
     }
-
-    AppendMenuW(menu, MF_STRING, kCommandSourceProperties, L"ソースプロパティ...");
-    AppendMenuW(menu, MF_STRING, kCommandSourceVolume, L"ボリューム...");
-    AppendMenuW(
-        menu,
-        MF_STRING | (item.canvasFit ? static_cast<UINT>(MF_CHECKED) : 0u),
-        kCommandFitCanvas,
-        L"キャンバスに合わせる");
-    AppendMenuW(
-        menu,
-        MF_STRING | (item.HasCrop() ? 0u : static_cast<UINT>(MF_GRAYED)),
-        kCommandResetCrop,
-        L"トリミングをリセット");
-
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kCommandRemoveSource, L"このソースを削除\tDel");
-
-    POINT screenPoint = point;
-    ClientToScreen(m_hwnd, &screenPoint);
-
-    const UINT command = TrackPopupMenuEx(
-        menu,
-        TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
-        screenPoint.x,
-        screenPoint.y,
-        m_hwnd,
-        nullptr);
-
-    DestroyMenu(menu);
-
-    if (command != 0) {
-        HandleSourceCommand(index, command);
-    }
+    // 実際に出すのは描画フレームの中（BuildContextMenuPopup）。
+    m_contextMenuIndex = index;
+    m_contextMenuCount = static_cast<int>(m_sources.size());
+    m_contextMenuPoint = point;
+    m_contextMenuRequested = true;
 }
 
 void App::HandleSourceCommand(int index, UINT commandId) {
@@ -1629,6 +1825,18 @@ void App::HandleSourceCommand(int index, UINT commandId) {
         break;
     case kCommandResetCrop:
         ResetSourceCrop(index);
+        break;
+    case kCommandSourceFront:
+        BringSourceToFront(index);
+        break;
+    case kCommandSourceUp:
+        MoveSourceUp(index);
+        break;
+    case kCommandSourceDown:
+        MoveSourceDown(index);
+        break;
+    case kCommandSourceBack:
+        SendSourceToBack(index);
         break;
     case kCommandRemoveSource:
         RemoveSource(static_cast<size_t>(index));
@@ -2645,12 +2853,6 @@ void App::LayoutSourcePropertiesWindow(int clientWidth, int clientHeight) {
         MoveWindow(state.hintLabel, margin, px(200.0f), contentWidth, px(44.0f), TRUE);
     }
 
-    if (state.bringFrontButton) {
-        MoveWindow(state.bringFrontButton, margin, buttonY, px(110.0f), buttonHeight, TRUE);
-    }
-    if (state.sendBackButton) {
-        MoveWindow(state.sendBackButton, margin + px(118.0f), buttonY, px(110.0f), buttonHeight, TRUE);
-    }
     if (state.cancelButton) {
         MoveWindow(
             state.cancelButton,
@@ -2864,17 +3066,6 @@ void App::UpdateSourcePropertiesState() {
     }
 
     UpdateSourcePropertiesHint();
-
-    // 前後に移動は「編集しているソース」だけ。
-    const bool editing = state.sourceIndex >= 0 && static_cast<size_t>(state.sourceIndex) < m_sources.size();
-    if (state.bringFrontButton) {
-        EnableWindow(
-            state.bringFrontButton,
-            editing && static_cast<size_t>(state.sourceIndex) + 1 < m_sources.size());
-    }
-    if (state.sendBackButton) {
-        EnableWindow(state.sendBackButton, editing && state.sourceIndex > 0);
-    }
 }
 
 bool App::ReadSourceSettings(SourceSettings& settings) const {
@@ -3163,16 +3354,6 @@ LRESULT App::SourcePropertiesWndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
             kSourceAudioCheckId);
         m_sourceProperties.hintLabel =
             createControl(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT, 0);
-        m_sourceProperties.bringFrontButton = createControl(
-            L"BUTTON",
-            L"最前面へ",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-            kSourceBringFrontButtonId);
-        m_sourceProperties.sendBackButton = createControl(
-            L"BUTTON",
-            L"最背面へ",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-            kSourceSendBackButtonId);
         m_sourceProperties.okButton = createControl(
             L"BUTTON",
             m_sourceProperties.sourceIndex >= 0 ? L"OK（適用）" : L"追加",
@@ -3194,8 +3375,6 @@ LRESULT App::SourcePropertiesWndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
             m_sourceProperties.audioCombo,
             m_sourceProperties.audioCheck,
             m_sourceProperties.hintLabel,
-            m_sourceProperties.bringFrontButton,
-            m_sourceProperties.sendBackButton,
             m_sourceProperties.okButton,
             m_sourceProperties.cancelButton,
         };
@@ -3264,24 +3443,6 @@ LRESULT App::SourcePropertiesWndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
             }
             return 0;
         }
-        if (id == kSourceBringFrontButtonId && code == BN_CLICKED) {
-            const int sourceIndex = m_sourceProperties.sourceIndex;
-            if (sourceIndex >= 0 && static_cast<size_t>(sourceIndex) < m_sources.size()) {
-                BringSourceToFront(sourceIndex);
-                m_sourceProperties.sourceIndex = static_cast<int>(m_sources.size()) - 1;
-                UpdateSourcePropertiesState();
-            }
-            return 0;
-        }
-        if (id == kSourceSendBackButtonId && code == BN_CLICKED) {
-            const int sourceIndex = m_sourceProperties.sourceIndex;
-            if (sourceIndex > 0 && static_cast<size_t>(sourceIndex) < m_sources.size()) {
-                SendSourceToBack(sourceIndex);
-                m_sourceProperties.sourceIndex = 0;
-                UpdateSourcePropertiesState();
-            }
-            return 0;
-        }
         return 0;
     }
 
@@ -3326,32 +3487,54 @@ void App::ResetSourceCrop(int index) {
     item.cropBottom = 1.0f;
 }
 
-void App::BringSourceToFront(int index) {
-    if (index < 0 || static_cast<size_t>(index) + 1 >= m_sources.size()) {
+// 重なり順の変更（本体）。m_sources の要素を index から target へ動かし、
+// 選択・音量窓・プロパティ画面が覚えている添え字も同じソースを指し続けるよう付け替える。
+void App::MoveSourceTo(int index, int target) {
+    const int count = static_cast<int>(m_sources.size());
+    if (index < 0 || index >= count || target < 0 || target >= count || index == target) {
         return;
     }
-    const size_t from = static_cast<size_t>(index);
-    SourceItem item = std::move(m_sources[from]);
-    m_sources.erase(m_sources.begin() + static_cast<std::ptrdiff_t>(from));
-    m_sources.push_back(std::move(item));
 
-    m_selectedIndex = static_cast<int>(m_sources.size()) - 1;
+    SourceItem item = std::move(m_sources[static_cast<size_t>(index)]);
+    m_sources.erase(m_sources.begin() + static_cast<std::ptrdiff_t>(index));
+    m_sources.insert(m_sources.begin() + static_cast<std::ptrdiff_t>(target), std::move(item));
+
+    const auto remap = [index, target](int value) {
+        if (value < 0) {
+            return value;
+        }
+        if (value == index) {
+            return target;
+        }
+        if (index < target && value > index && value <= target) {
+            return value - 1;
+        }
+        if (target < index && value >= target && value < index) {
+            return value + 1;
+        }
+        return value;
+    };
+    m_selectedIndex = remap(m_selectedIndex);
+    m_volumeWindow.sourceIndex = remap(m_volumeWindow.sourceIndex);
+    m_sourceProperties.sourceIndex = remap(m_sourceProperties.sourceIndex);
     m_hoverIndex = -1;
     ResetDrag();
 }
 
-void App::SendSourceToBack(int index) {
-    if (index <= 0 || static_cast<size_t>(index) >= m_sources.size()) {
-        return;
-    }
-    const size_t from = static_cast<size_t>(index);
-    SourceItem item = std::move(m_sources[from]);
-    m_sources.erase(m_sources.begin() + static_cast<std::ptrdiff_t>(from));
-    m_sources.insert(m_sources.begin(), std::move(item));
+void App::BringSourceToFront(int index) {
+    MoveSourceTo(index, static_cast<int>(m_sources.size()) - 1);
+}
 
-    m_selectedIndex = 0;
-    m_hoverIndex = -1;
-    ResetDrag();
+void App::SendSourceToBack(int index) {
+    MoveSourceTo(index, 0);
+}
+
+void App::MoveSourceUp(int index) {
+    MoveSourceTo(index, index + 1);
+}
+
+void App::MoveSourceDown(int index) {
+    MoveSourceTo(index, index - 1);
 }
 
 float App::EffectiveAspect(SourceItem const& item) const {
