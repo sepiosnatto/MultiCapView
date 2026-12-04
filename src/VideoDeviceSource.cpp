@@ -360,7 +360,7 @@ void VideoDeviceSource::WorkerThread() {
     try {
         openResult = OpenDevice();
     } catch (winrt::hresult_error const& error) {
-        openResult = error.code();
+        openResult = error.code().value;
         m_initMessage = error.message().c_str();
     } catch (...) {
         openResult = E_FAIL;
