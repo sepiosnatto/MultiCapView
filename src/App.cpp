@@ -1,5 +1,7 @@
 // MultiCapView (MCV) - メインウィンドウとアプリケーション実装
 #include "App.h"
+#include "CaptureSource.h"
+#include "VideoDeviceSource.h"
 #include "WindowPicker.h"
 
 #include <windowsx.h>
@@ -13,6 +15,7 @@ constexpr UINT kCommandAddSource = 1001;
 constexpr UINT kCommandClearSources = 1002;
 constexpr UINT kCommandExit = 1003;
 constexpr UINT kCommandRemoveSelected = 1004;
+constexpr UINT kCommandAddCaptureDevice = 1005;
 // ソース（ウィンドウ）を右クリックしたときのメニュー
 constexpr UINT kCommandToggleAudio = 1101;
 constexpr UINT kCommandResetCrop = 1102;
@@ -106,6 +109,51 @@ wchar_t const* ScaleModeShortLabel(ScaleMode mode) {
     }
 }
 
+// メニューに出す名前を整える（& はアクセラレータ記号なのでエスケープする）。
+std::wstring EscapeMenuText(std::wstring const& text) {
+    std::wstring escaped;
+    escaped.reserve(text.size() + 8);
+    for (wchar_t ch : text) {
+        if (ch == L'&') {
+            escaped.append(L"&&");
+        } else if (ch == L'\t') {
+            escaped.push_back(L' ');
+        } else {
+            escaped.push_back(ch);
+        }
+    }
+    return escaped;
+}
+
+std::wstring TruncateMenuText(std::wstring const& text, size_t maxLength) {
+    if (text.size() <= maxLength) {
+        return text;
+    }
+    return text.substr(0, maxLength - 1) + L"…";
+}
+
+void ShowDeviceCaptureError(HWND owner, VideoDeviceEntry const& entry, winrt::hresult_error const& error) {
+    const unsigned int codeValue = static_cast<unsigned int>(error.code().value);
+    const wchar_t digits[] = L"0123456789ABCDEF";
+    std::wstring code = L"0x";
+    for (int shift = 28; shift >= 0; shift -= 4) {
+        code.push_back(digits[(codeValue >> shift) & 0xFu]);
+    }
+
+    std::wstring message = L"「";
+    message += entry.friendlyName;
+    message += L"」を開けませんでした。\n\n";
+    message += error.message().c_str();
+    message += L" (";
+    message += code;
+    message += L")\n\n";
+    message += L"・OBS やカメラアプリなど、他のアプリがそのデバイスを使っていないか確認してください。\n";
+    message += L"・USB を抜き差ししてから、もう一度試してみてください。\n";
+    message += L"・Web カメラなら「設定 → プライバシー → カメラ」でアクセスが許可されているか確認してください。\n";
+    message += L"・キャプチャボードが HDCP などで保護された映像を出している場合は映せません。";
+    MessageBoxW(owner, message.c_str(), L"MultiCapView (MCV)", MB_OK | MB_ICONWARNING);
+}
+
 void ShowCaptureError(HWND owner, WindowEntry const& entry, winrt::hresult_error const& error) {
     const unsigned int codeValue = static_cast<unsigned int>(error.code().value);
     const wchar_t digits[] = L"0123456789ABCDEF";
@@ -179,6 +227,12 @@ HMENU App::BuildMenuBar() {
 
     HMENU sourceMenu = CreatePopupMenu();
     AppendMenuW(sourceMenu, MF_STRING, kCommandAddSource, L"ウィンドウを追加(&A)...\tCtrl+N");
+    AppendMenuW(
+        sourceMenu,
+        MF_STRING,
+        kCommandAddCaptureDevice,
+        L"キャプチャデバイスを追加(&D)...\tCtrl+Shift+N");
+    AppendMenuW(sourceMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(sourceMenu, MF_STRING, kCommandClearSources, L"すべてクリア(&C)");
     AppendMenuW(menuBar, MF_POPUP, reinterpret_cast<UINT_PTR>(sourceMenu), L"ソース(&S)");
 
@@ -526,8 +580,16 @@ void App::Render() {
 
 void App::PruneClosedSources() {
     for (size_t i = 0; i < m_sources.size();) {
-        CaptureSource* source = m_sources[i].capture.get();
-        const bool dead = (!source) || source->IsClosed() || !IsWindow(source->TargetWindow());
+        ICaptureSource* source = m_sources[i].capture.get();
+        bool dead = (!source) || source->IsClosed();
+        if (!dead) {
+            // ウィンドウのソースだけ、対象ウィンドウが閉じられたら取り除く。
+            // キャプチャデバイスのソースは TargetWindow() が nullptr なのでここでは死んでいない。
+            const HWND target = source->TargetWindow();
+            if (target != nullptr && !IsWindow(target)) {
+                dead = true;
+            }
+        }
         if (dead) {
             StopSourceAudio(m_sources[i]);
             m_sources.erase(m_sources.begin() + static_cast<std::ptrdiff_t>(i));
@@ -575,6 +637,58 @@ void App::AddSource() {
         MessageBoxW(
             m_hwnd,
             L"キャプチャの開始中に予期しないエラーが発生しました。",
+            L"MultiCapView (MCV)",
+            MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    SourceItem item;
+    item.capture = std::move(source);
+    PlaceNewSource(item);
+    m_sources.push_back(std::move(item));
+    m_selectedIndex = static_cast<int>(m_sources.size()) - 1;
+    UpdateTitle();
+}
+
+void App::AddCaptureDevice() {
+    if (!m_renderer.Device()) {
+        MessageBoxW(
+            m_hwnd,
+            L"Direct3D デバイスの準備ができていません。アプリを起動し直してみてください。",
+            L"MultiCapView (MCV)",
+            MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    std::vector<VideoDeviceEntry> devices = EnumerateVideoCaptureDevices();
+    if (devices.empty()) {
+        MessageBoxW(
+            m_hwnd,
+            L"映像キャプチャデバイスが見つかりませんでした。\n\n"
+            L"・USB キャプチャボード（ゲーム機の HDMI 取り込みなど）や Web カメラが接続されているか確認してください。\n"
+            L"・OBS など他のアプリがそのデバイスを使っていると、こちらからは開けません。\n"
+            L"・接続した直後は、少し待ってからもう一度試してみてください。",
+            L"MultiCapView (MCV)",
+            MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+
+    const size_t index = ShowVideoDevicePickerMenu(m_hwnd, devices);
+    if (index == kNoVideoDevice || index >= devices.size()) {
+        return;
+    }
+
+    const VideoDeviceEntry entry = devices[index];
+    auto source = std::make_unique<VideoDeviceSource>();
+    try {
+        source->Start(entry.symbolicLink, entry.friendlyName);
+    } catch (winrt::hresult_error const& error) {
+        ShowDeviceCaptureError(m_hwnd, entry, error);
+        return;
+    } catch (...) {
+        MessageBoxW(
+            m_hwnd,
+            L"キャプチャデバイスの開始中に予期しないエラーが発生しました。",
             L"MultiCapView (MCV)",
             MB_OK | MB_ICONWARNING);
         return;
@@ -643,6 +757,7 @@ void App::ShowCanvasContextMenu(POINT const& point) {
         return;
     }
     AppendMenuW(menu, MF_STRING, kCommandAddSource, L"ウィンドウを追加(&A)...");
+    AppendMenuW(menu, MF_STRING, kCommandAddCaptureDevice, L"キャプチャデバイスを追加(&D)...");
     AppendMenuW(
         menu,
         MF_STRING | (m_sources.empty() ? static_cast<UINT>(MF_GRAYED) : 0u),
@@ -686,6 +801,9 @@ void App::OnCommand(UINT commandId) {
     case kCommandAddSource:
         AddSource();
         break;
+    case kCommandAddCaptureDevice:
+        AddCaptureDevice();
+        break;
     case kCommandClearSources:
         ClearSources();
         break;
@@ -719,9 +837,15 @@ void App::OnCommand(UINT commandId) {
 
 void App::OnKeyDown(WPARAM key) {
     const bool controlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
 
     if (controlDown && key == 'N') {
-        AddSource();
+        // Ctrl+Shift+N はキャプチャデバイス、Ctrl+N はウィンドウ
+        if (shiftDown) {
+            AddCaptureDevice();
+        } else {
+            AddSource();
+        }
         return;
     }
     if (!controlDown && key == 'M') {
@@ -1084,11 +1208,21 @@ void App::ShowSourceContextMenu(int index, POINT const& point) {
     }
 
     const UINT audioFlags = MF_STRING | (item.audioEnabled ? static_cast<UINT>(MF_CHECKED) : 0u);
-    AppendMenuW(
-        menu,
-        audioFlags,
-        kCommandToggleAudio,
-        item.audioEnabled ? L"🔇 音声を止める（出力中）" : L"🔊 音声を出力する（ミュート中）");
+    const bool windowSource = item.capture && item.capture->ProcessId() != 0;
+    if (windowSource) {
+        AppendMenuW(
+            menu,
+            audioFlags,
+            kCommandToggleAudio,
+            item.audioEnabled ? L"🔇 音声を止める（出力中）" : L"🔊 音声を出力する（ミュート中）");
+    } else {
+        // キャプチャデバイスにはプロセスが無いので、プロセスループバック音声は使えない。
+        AppendMenuW(
+            menu,
+            MF_STRING | MF_GRAYED,
+            kCommandToggleAudio,
+            L"🔊 音声（ウィンドウのみ対応）");
+    }
 
     AppendMenuW(
         menu,
@@ -1114,6 +1248,18 @@ void App::ShowSourceContextMenu(int index, POINT const& point) {
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kCommandRemoveSource, L"🗑️ このソースを削除\tDel");
+
+    // どのソースのメニューかを上に出す（デバイスは「キャプチャデバイス」と添える）
+    // header はメニューを表示し終わるまで生かしておく必要がある。
+    std::wstring header;
+    if (item.capture) {
+        header = EscapeMenuText(TruncateMenuText(item.capture->Title(), 60));
+        if (!windowSource) {
+            header += L"（キャプチャデバイス）";
+        }
+        InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING | MF_DISABLED, 0, header.c_str());
+        InsertMenuW(menu, 1, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
+    }
 
     POINT screenPoint = point;
     ClientToScreen(m_hwnd, &screenPoint);
@@ -1174,8 +1320,16 @@ void App::ToggleSourceAudio(int index) {
         return;
     }
 
-    DWORD processId = 0;
-    GetWindowThreadProcessId(item.capture->TargetWindow(), &processId);
+    const DWORD processId = item.capture->ProcessId();
+    if (processId == 0) {
+        MessageBoxW(
+            m_hwnd,
+            L"このソースは映像キャプチャデバイスなので、音声は取り出せません。\n"
+            L"音声を出せるのはウィンドウ（アプリ）のソースだけです。",
+            L"MultiCapView (MCV)",
+            MB_OK | MB_ICONINFORMATION);
+        return;
+    }
 
     std::wstring error;
     const uint64_t id = m_audio.AddSource(processId, error);

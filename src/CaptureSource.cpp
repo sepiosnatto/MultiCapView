@@ -85,6 +85,8 @@ void CaptureSource::Start(wgdd::IDirect3DDevice const& rtDevice, ID3D11Device* d
     m_rtDevice = rtDevice;
     m_d3dDevice = d3dDevice;
     m_target = target;
+    m_processId = 0;
+    GetWindowThreadProcessId(target, &m_processId);
     m_title = std::move(title);
     m_closed.store(false);
     m_stopped.store(false);
@@ -196,6 +198,7 @@ void CaptureSource::Stop() {
     m_framePool = nullptr;
     m_item = nullptr;
     m_target = nullptr;
+    m_processId = 0;
     m_d3dDevice = nullptr;
 }
 

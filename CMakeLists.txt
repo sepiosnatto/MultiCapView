@@ -15,6 +15,7 @@ add_executable(MultiCapView WIN32
     src/App.cpp
     src/Renderer.cpp
     src/CaptureSource.cpp
+    src/VideoDeviceSource.cpp
     src/AudioMixer.cpp
     src/WindowPicker.cpp
 )
@@ -44,6 +45,10 @@ target_link_libraries(MultiCapView PRIVATE
     dwmapi
     mmdevapi
     avrt
+    mfplat      # Media Foundation のコア（MFStartup / MFEnumDeviceSources / メディアタイプ）
+    mf          # MFCreateDeviceSource（デバイスのメディアソース）
+    mfreadwrite # ソースリーダー（MFCreateSourceReaderFromMediaSource）
+    mfuuid      # MFVideoFormat_RGB32 / MF_DEVSOURCE_ATTRIBUTE_* の GUID
     user32
     gdi32
     ole32

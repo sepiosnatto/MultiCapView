@@ -3,7 +3,7 @@
 
 #include "Common.h"
 #include "Renderer.h"
-#include "CaptureSource.h"
+#include "ICaptureSource.h"
 #include "AudioMixer.h"
 
 namespace mcv {
@@ -28,7 +28,9 @@ private:
     };
 
     struct SourceItem {
-        std::unique_ptr<CaptureSource> capture;
+        // ウィンドウ（CaptureSource）とキャプチャデバイス（VideoDeviceSource）を
+        // 同じように扱うための共通インターフェース。
+        std::unique_ptr<ICaptureSource> capture;
 
         // キャンバスに対する正規化座標（0.0 - 1.0）。ウィンドウをリサイズしても配置が保たれる。
         float x = 0.05f;
@@ -77,6 +79,7 @@ private:
     void PruneClosedSources();
 
     void AddSource();
+    void AddCaptureDevice();
     void ClearSources();
     void RemoveSource(size_t index);
     void ShowCanvasContextMenu(POINT const& point);

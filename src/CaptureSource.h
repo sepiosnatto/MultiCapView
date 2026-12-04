@@ -5,6 +5,7 @@
 #pragma once
 
 #include "Common.h"
+#include "ICaptureSource.h"
 
 namespace mcv {
 
@@ -12,28 +13,29 @@ namespace wgc = winrt::Windows::Graphics::Capture;
 namespace wgdd = winrt::Windows::Graphics::DirectX::Direct3D11;
 namespace wgdx = winrt::Windows::Graphics::DirectX;
 
-class CaptureSource {
+class CaptureSource final : public ICaptureSource {
 public:
     CaptureSource() = default;
-    ~CaptureSource();
+    ~CaptureSource() override;
 
     CaptureSource(CaptureSource const&) = delete;
     CaptureSource& operator=(CaptureSource const&) = delete;
 
     // 失敗すると winrt::hresult_error を投げる。
     void Start(wgdd::IDirect3DDevice const& rtDevice, ID3D11Device* d3dDevice, HWND target, std::wstring title);
-    void Stop();
+    void Stop() override;
 
-    HWND TargetWindow() const noexcept { return m_target; }
-    std::wstring const& Title() const noexcept { return m_title; }
-    bool IsClosed() const noexcept { return m_closed.load(); }
+    HWND TargetWindow() const noexcept override { return m_target; }
+    DWORD ProcessId() const noexcept override { return m_processId; }
+    std::wstring const& Title() const noexcept override { return m_title; }
+    bool IsClosed() const noexcept override { return m_closed.load(); }
 
     // キャプチャした映像のアスペクト比（幅 / 高さ）。最初のフレームまではウィンドウサイズから推定。
-    float ContentAspect() const;
+    float ContentAspect() const override;
 
     // 描画スレッドから毎フレーム呼ぶ。最新フレームを内部テクスチャへコピーし、その SRV を返す。
     // まだフレームが来ていなければ nullptr。
-    ID3D11ShaderResourceView* AcquireLatest(ID3D11DeviceContext* context, ID3D11Device* device);
+    ID3D11ShaderResourceView* AcquireLatest(ID3D11DeviceContext* context, ID3D11Device* device) override;
 
 private:
     void OnFrameArrived(wgc::Direct3D11CaptureFramePool const& pool, winrt::Windows::Foundation::IInspectable const& args);
@@ -56,6 +58,7 @@ private:
     ID3D11Device* m_d3dDevice = nullptr; // Renderer が所有。ここでは所有しない。
 
     HWND m_target = nullptr;
+    DWORD m_processId = 0;
     std::wstring m_title;
     winrt::event_token m_frameArrivedToken{};
     bool m_handlerRegistered = false;
