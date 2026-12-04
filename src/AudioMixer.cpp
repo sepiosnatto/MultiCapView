@@ -7,7 +7,7 @@
 // 音声を ON にしたソースぶんを加算ミックスして既定の出力デバイスへ流す。
 //
 // 録音デバイス（USB キャプチャボードの音声入力など）は DirectShow で取り込む。
-//   デバイス(CLSID_AudioInputDeviceCategory) → SampleGrabber(16bit PCM) → NullRenderer
+//   デバイス(CLSID_AudioInputDeviceCategory) → SampleGrabber(PCM) → NullRenderer
 // グラフのリファレンスクロックは既定（システムクロック）のまま使う。外すと録音デバイスが
 // サンプルを送らなくなり、BufferCB に 1 バイトも来ない（受信 0.0 KB）ことがある。
 //
@@ -809,6 +809,45 @@ private:
         return buffer;
     }
 
+    // 音声形式の生データ（AM_MEDIA_TYPE::pbFormat）が非圧縮 PCM かを調べる。
+    //   WAVE_FORMAT_PCM / WAVE_FORMAT_IEEE_FLOAT、または WAVE_FORMAT_EXTENSIBLE で
+    //   SubFormat が PCM / IEEE_FLOAT のものを PCM とみなす。
+    //   PCM なら true を返し、float かどうかとサンプル幅（bit）を返す。
+    //   SubFormat（WAVEFORMATEXTENSIBLE の 18 バイト目以降）を読むため、10〜18 バイトではなく
+    //   pbFormat の生データを丸ごと受け取る。
+    static bool ReadPcmInfo(std::vector<BYTE> const& block, bool& isFloat, WORD& bits) {
+        isFloat = false;
+        bits = 0;
+        if (block.size() < sizeof(WAVEFORMATEX)) {
+            return false;
+        }
+        auto const* format = reinterpret_cast<WAVEFORMATEX const*>(block.data());
+        bits = format->wBitsPerSample;
+        if (bits == 0 && format->nChannels != 0) {
+            bits = static_cast<WORD>((format->nBlockAlign / format->nChannels) * 8);
+        }
+        if (format->wFormatTag == WAVE_FORMAT_PCM) {
+            return true;
+        }
+        if (format->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) {
+            isFloat = true;
+            return true;
+        }
+        if (format->wFormatTag != WAVE_FORMAT_EXTENSIBLE) {
+            return false;
+        }
+        constexpr WORD kExtendedExtraBytes = 22;
+        if (format->cbSize < kExtendedExtraBytes || block.size() < sizeof(WAVEFORMATEXTENSIBLE)) {
+            return false;
+        }
+        auto const* extended = reinterpret_cast<WAVEFORMATEXTENSIBLE const*>(block.data());
+        if (IsEqualGUID(extended->SubFormat, kSubtypeIeeeFloat) != 0) {
+            isFloat = true;
+            return true;
+        }
+        return IsEqualGUID(extended->SubFormat, kSubtypePcm) != 0;
+    }
+
     // 2 つの音声形式が同じか（SetFormat で形式が変わったかを言うため）。
     static bool IsSameAudioFormat(WAVEFORMATEX const& a, WAVEFORMATEX const& b) {
         return a.wFormatTag == b.wFormatTag &&
@@ -1071,7 +1110,8 @@ private:
         EnableAudioInputPins(m_sourceFilter.get());
         LogCrossbarRouting();
 
-        // 4) 16bit PCM（出力に近いレート・チャンネル）を要求する。通らなければ既定のまま。
+        // 4) 音声形式を決める。既定の形式がそのまま使える PCM なら、デバイスには何も要求せず既定のまま使う。
+        //    変える必要があるときだけ 16bit PCM（出力に近いレート・チャンネル）を要求する。
         const bool formatSet = SelectAndSetAudioFormat(capturePin.get(), m_targetRate, m_targetChannels, m_chosenFormat);
         if (!formatSet) {
             AudioLog(L"録音デバイスに 16bit PCM を要求できませんでした。デバイスの既定の形式で受け取ります。");
@@ -1282,7 +1322,7 @@ private:
             m_openMessage = L"この録音デバイスの音声形式（float32 以外）には対応していません";
             return E_FAIL;
         }
-        if (!isFloat && bits != 8 && bits != 16 && bits != 32) {
+        if (!isFloat && bits != 8 && bits != 16 && bits != 24 && bits != 32) {
             m_openMessage = L"この録音デバイスの音声形式（" + std::to_wstring(bits) + L" bit）には対応していません";
             return E_FAIL;
         }
@@ -1346,7 +1386,10 @@ private:
         }
     }
 
-    // 16bit PCM の候補を 1 つ選んで SetFormat する（成功したら chosen に形式が入る）。
+    // 録音デバイスの音声形式を決める。
+    //   既定の形式がそのまま使える非圧縮 PCM なら SetFormat は呼ばず、その既定のまま使う（何も変えない）。
+    //   既定が読めない・非 PCM・扱えないレート/チャンネル数のときだけ、候補から 16bit PCM を選んで SetFormat する。
+    //   成功したら chosen に使う形式が入る。
     bool SelectAndSetAudioFormat(IPin* pin, DWORD preferredRate, WORD preferredChannels, WAVEFORMATEX& chosen) {
         if (!pin) {
             return false;
@@ -1355,12 +1398,48 @@ private:
         // 形式を「変えたかどうか」を後でログに出すため、指定前の形式（ピンが名乗っている既定）を読む。
         // MS2109 / MiraBox 系の USB キャプチャは、SetFormat で形式を変えると無音になることがあるので、
         // 実際に変わったかをログで確かめられるようにする。
+        // あわせて、既定の形式がそのまま使える PCM かどうかの判定にも使うため、生データごと読む。
         WAVEFORMATEX before{};
-        const bool hasBefore = ReadPreferredFormat(pin, before);
+        std::vector<BYTE> beforeBlock;
+        const bool hasBefore = ReadPreferredFormatBlock(pin, beforeBlock);
         if (hasBefore) {
+            std::memcpy(&before, beforeBlock.data(), sizeof(WAVEFORMATEX));
             AudioLog(L"録音デバイスの指定前の音声形式: %s", FormatDescription(before).c_str());
         } else {
             AudioLog(L"録音デバイスの指定前の音声形式（GetFormat）を取得できませんでした。");
+        }
+
+        // 既定の形式が、変換側でもそのまま受け取れる非圧縮 PCM なら、SetFormat を一切呼ばずに既定のまま使う。
+        //   MS2109 / MiraBox 系（デジタル オーディオ インターフェイス）の USB キャプチャは、
+        //   既定の 44100 Hz を SetFormat で 48000 Hz に変えると、グラフは動いても音声が 0 バイトのまま
+        //   届かなくなることがある（実機で「受信 0.0 KB」）。
+        //   AudioMixer 側は m_needsConvert で 44100 Hz → 48000 Hz のリサンプルを自分で行えるので、
+        //   デバイス側のレートをわざわざ 48000 Hz へ変える必要はない。
+        bool defaultIsFloat = false;
+        WORD defaultBits = 0;
+        if (hasBefore && ReadPcmInfo(beforeBlock, defaultIsFloat, defaultBits) &&
+            before.nChannels >= 1 && before.nChannels <= 2 &&
+            before.nSamplesPerSec >= 8000u && before.nSamplesPerSec <= 192000u &&
+            before.nBlockAlign != 0 && before.nAvgBytesPerSec != 0) {
+            // 変換側（ReadConnectedFormat）が扱えるサンプル幅は 8/16/24/32bit の整数と 32bit float。
+            const bool mixerCanRead = defaultIsFloat
+                ? (defaultBits == 32)
+                : (defaultBits == 8 || defaultBits == 16 || defaultBits == 24 || defaultBits == 32);
+            if (mixerCanRead) {
+                chosen = before;
+                if (chosen.wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
+                    // 拡張部分は持ち回らないので、等価な基本形式（PCM / float）に直して渡す。
+                    chosen.wFormatTag = defaultIsFloat ? WAVE_FORMAT_IEEE_FLOAT : WAVE_FORMAT_PCM;
+                    chosen.cbSize = 0;
+                }
+                AudioLog(
+                    L"録音デバイスの指定前の形式がすでに有効なため SetFormat を省略: %s",
+                    FormatDescription(chosen).c_str());
+                return true;
+            }
+            AudioLog(
+                L"録音デバイスの指定前の形式は PCM ですが %u bit は変換側で扱えないため、16bit PCM を要求します。",
+                static_cast<unsigned>(defaultBits));
         }
 
         winrt::com_ptr<IAMStreamConfig> config;
@@ -1481,8 +1560,10 @@ private:
         return false;
     }
 
-    // pin が今名乗っている音声形式（形式を指定する前の既定）を読む。
-    static bool ReadPreferredFormat(IPin* pin, WAVEFORMATEX& format) {
+    // pin が今名乗っている音声形式（形式を指定する前の既定）の生データ（AM_MEDIA_TYPE::pbFormat）を読む。
+    // WAVE_FORMATEXTENSIBLE の SubFormat まで見たいので、WAVEFORMATEX の 18 バイトだけでなく全部をコピーする。
+    static bool ReadPreferredFormatBlock(IPin* pin, std::vector<BYTE>& block) {
+        block.clear();
         if (pin == nullptr) {
             return false;
         }
@@ -1499,12 +1580,22 @@ private:
         if (IsEqualGUID(mediaType->formattype, FORMAT_WaveFormatEx) &&
             mediaType->pbFormat != nullptr &&
             mediaType->cbFormat >= sizeof(WAVEFORMATEX)) {
-            std::memcpy(&format, mediaType->pbFormat, sizeof(WAVEFORMATEX));
+            block.assign(mediaType->pbFormat, mediaType->pbFormat + mediaType->cbFormat);
             ok = true;
         }
         ds::FreeMediaTypeBlock(*mediaType);
         CoTaskMemFree(mediaType);
         return ok;
+    }
+
+    // pin が今名乗っている音声形式（形式を指定する前の既定）を読む。
+    static bool ReadPreferredFormat(IPin* pin, WAVEFORMATEX& format) {
+        std::vector<BYTE> block;
+        if (!ReadPreferredFormatBlock(pin, block)) {
+            return false;
+        }
+        std::memcpy(&format, block.data(), sizeof(WAVEFORMATEX));
+        return true;
     }
 
     // デバイスの出力 pin に、20ms ぶん程度の小さめのバッファを提案する（接続の前に呼ぶ）。
@@ -1623,6 +1714,16 @@ private:
             const short* source = reinterpret_cast<short const*>(data);
             for (size_t i = 0; i < srcSamples; ++i) {
                 m_sourceScratch[i] = static_cast<float>(source[i]) / 32768.0f;
+            }
+        } else if (m_sourceBytesPerSample == 3) {
+            // 24bit PCM（リトルエンディアン、符号付き）。上位 16bit を残す形で float にする。
+            for (size_t i = 0; i < srcSamples; ++i) {
+                BYTE const* sample = data + i * 3;
+                const int value = static_cast<int>(
+                    (static_cast<uint32_t>(sample[2]) << 24) |
+                    (static_cast<uint32_t>(sample[1]) << 16) |
+                    (static_cast<uint32_t>(sample[0]) << 8));
+                m_sourceScratch[i] = static_cast<float>(static_cast<double>(value) / 2147483648.0);
             }
         } else if (m_sourceBytesPerSample == 4) {
             const int* source = reinterpret_cast<int const*>(data);
