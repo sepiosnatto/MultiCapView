@@ -8,7 +8,8 @@
 //
 // 録音デバイス（USB キャプチャボードの音声入力など）は DirectShow で取り込む。
 //   デバイス(CLSID_AudioInputDeviceCategory) → SampleGrabber(16bit PCM) → NullRenderer
-// リファレンスクロックを外してあるので、デバイスが作った音声が待たされずに届く。
+// グラフのリファレンスクロックは既定（システムクロック）のまま使う。外すと録音デバイスが
+// サンプルを送らなくなり、BufferCB に 1 バイトも来ない（受信 0.0 KB）ことがある。
 //
 // 構成:
 //   ソースごとのキャプチャスレッド(MTA) … プロセスループバック / DirectShow で音声を取り、float にしてリングへ
@@ -522,8 +523,10 @@ private:
 //
 // AmarecTV と同じ DirectShow の CLSID_AudioInputDeviceCategory でデバイスを開き、
 //   デバイス → SampleGrabber（16bit PCM を要求）→ NullRenderer
-// のグラフで音声を受け取る。グラフは IMediaFilter::SetSyncSource(nullptr) で
-// リファレンスクロックを外してあるので、デバイスが作った音声が待たされずに BufferCB へ来る。
+// のグラフで音声を受け取る。グラフのリファレンスクロックは既定（システムクロック）のまま残す。
+// SetSyncSource(nullptr) でクロックを外すと、録音デバイスによってはサンプルの送出が止まり、
+// BufferCB に 1 バイトも来なくなる（受信 0.0 KB）。音声は NullRenderer へ流していて描画待ちが
+// 無いので、クロックを残しても遅延は増えない（遅延は接続前のバッファ長の提案で抑える）。
 //
 // 受け取った形式（16bit PCM が基本。float32 のデバイスもある）は、ミキサーの出力
 // フォーマット（出力デバイスと同じチャンネル数・サンプリング周波数の float インターリーブ）
@@ -834,13 +837,18 @@ private:
             return Fail(hr, L"NullRenderer をグラフへ追加できませんでした");
         }
 
-        // 6) 接続
+        // 6) バッファ長を小さめ（20ms 程度）に提案する。接続の前に行う。
+        //    SampleGrabber の既定は 500ms 前後と大きく、そのまま繋ぐと音声が遅れて聞こえる。
+        //    提案できないデバイスは既定のままで構わないので、失敗しても続行する。
+        SuggestCaptureBufferSize(capturePin.get());
+
+        // 7) 接続
         hr = ConnectGraph(capturePin.get());
         if (FAILED(hr)) {
             return Fail(hr, L"録音デバイスの音声を SampleGrabber へ接続できませんでした");
         }
 
-        // 7) コールバック（参照カウント 1 を m_callback が持ち、SetCallback がさらに 1 つ持つ）
+        // 8) コールバック（参照カウント 1 を m_callback が持ち、SetCallback がさらに 1 つ持つ）
         auto* callback = new (std::nothrow) GrabberCallback(this);
         if (callback == nullptr) {
             return Fail(E_OUTOFMEMORY, L"コールバック用のメモリを確保できませんでした");
@@ -852,7 +860,7 @@ private:
             return Fail(hr, L"SampleGrabber にコールバックを設定できませんでした");
         }
 
-        // 8) 実際に届く音声の形式
+        // 9) 実際に届く音声の形式
         AM_MEDIA_TYPE connectedType{};
         hr = m_grabber->GetConnectedMediaType(&connectedType);
         if (FAILED(hr)) {
@@ -867,15 +875,15 @@ private:
                                       : m_openMessage);
         }
 
-        // 9) リファレンスクロックを外す（遅延をためない）
-        const HRESULT clockResult = ds::DisableGraphClock(m_graph.get());
-        if (FAILED(clockResult)) {
-            AudioLog(
-                L"録音デバイスのリファレンスクロックを外せませんでした（%s）",
-                FormatHresult(clockResult).c_str());
-        }
+        // 10) リファレンスクロックは外さない（既定のシステムクロックのまま使う）。
+        //     DirectShow の録音デバイス（USB オーディオなど）は、SetSyncSource(nullptr) で
+        //     クロックを外すとサンプルの送出が止まり、BufferCB に 1 バイトも来ないことがある
+        //     （実機で「受信 0.0 KB」になった原因）。音声は NullRenderer に流していて映像の
+        //     ような描画待ちが無いので、既定のクロックでも遅延は増えない。
+        //     音声の遅延は、上の 6) のバッファ長の提案で抑える。
+        //     ※映像側（VideoDeviceSource）は今まで通り DisableGraphClock で外したままにする。
 
-        // 10) 再生制御とイベント
+        // 11) 再生制御とイベント
         hr = m_graph->QueryInterface(IID_IMediaControl, m_control.put_void());
         if (FAILED(hr) || !m_control) {
             return Fail(FAILED(hr) ? hr : E_NOINTERFACE, L"グラフの制御（IMediaControl）を取得できませんでした");
@@ -1152,12 +1160,113 @@ private:
         return false;
     }
 
+    // pin が今名乗っている音声形式（形式を指定する前の既定）を読む。
+    static bool ReadPreferredFormat(IPin* pin, WAVEFORMATEX& format) {
+        if (pin == nullptr) {
+            return false;
+        }
+        winrt::com_ptr<IAMStreamConfig> config;
+        if (FAILED(pin->QueryInterface(IID_IAMStreamConfig, config.put_void())) || !config) {
+            return false;
+        }
+        AM_MEDIA_TYPE* mediaType = nullptr;
+        if (FAILED(config->GetFormat(&mediaType)) || mediaType == nullptr) {
+            return false;
+        }
+
+        bool ok = false;
+        if (IsEqualGUID(mediaType->formattype, FORMAT_WaveFormatEx) &&
+            mediaType->pbFormat != nullptr &&
+            mediaType->cbFormat >= sizeof(WAVEFORMATEX)) {
+            std::memcpy(&format, mediaType->pbFormat, sizeof(WAVEFORMATEX));
+            ok = true;
+        }
+        ds::FreeMediaTypeBlock(*mediaType);
+        CoTaskMemFree(mediaType);
+        return ok;
+    }
+
+    // デバイスの出力 pin に、20ms ぶん程度の小さめのバッファを提案する（接続の前に呼ぶ）。
+    // SampleGrabber の既定のバッファは 500ms 前後と大きく、そのまま繋ぐと音声が遅れて聞こえる。
+    // 提案を受け付けないデバイスは既定のままで構わないので、失敗してもログだけ残して続行する。
+    void SuggestCaptureBufferSize(IPin* capturePin) {
+        if (capturePin == nullptr) {
+            return;
+        }
+
+        DWORD bytesPerSecond = m_chosenFormat.nAvgBytesPerSec;
+        WORD blockAlign = m_chosenFormat.nBlockAlign;
+        if (bytesPerSecond == 0 || blockAlign == 0) {
+            // 形式を指定できなかった（formatSet が false）ときは、デバイスの既定の形式から取る。
+            WAVEFORMATEX preferred{};
+            if (!ReadPreferredFormat(capturePin, preferred)) {
+                return;
+            }
+            bytesPerSecond = preferred.nAvgBytesPerSec;
+            blockAlign = preferred.nBlockAlign;
+        }
+        if (bytesPerSecond == 0) {
+            return;
+        }
+
+        // 20ms ぶん（最低 1024 バイト）。ブロック境界に揃える。
+        DWORD target = bytesPerSecond / 50;
+        if (target < 1024) {
+            target = 1024;
+        }
+        if (blockAlign > 1) {
+            target = ((target + blockAlign - 1) / blockAlign) * blockAlign;
+        }
+
+        winrt::com_ptr<IAMBufferNegotiation> negotiation;
+        HRESULT hr = capturePin->QueryInterface(IID_IAMBufferNegotiation, negotiation.put_void());
+        if (FAILED(hr) || !negotiation) {
+            // pin ではなくフィルタ本体が持っているデバイスもあるので、そちらにも聞く。
+            negotiation = nullptr;
+            hr = m_sourceFilter ? m_sourceFilter->QueryInterface(IID_IAMBufferNegotiation, negotiation.put_void())
+                                : E_NOINTERFACE;
+        }
+        if (FAILED(hr) || !negotiation) {
+            return; // 交渉できないデバイスは既定のバッファで繋ぐ
+        }
+
+        ALLOCATOR_PROPERTIES properties{};
+        properties.cBuffers = 4;
+        properties.cbBuffer = static_cast<long>(target);
+        properties.cbAlign = static_cast<long>(blockAlign > 0 ? blockAlign : 1);
+        properties.cbPrefix = 0;
+        hr = negotiation->SuggestAllocatorProperties(&properties);
+        if (FAILED(hr)) {
+            AudioLog(
+                L"録音デバイスにバッファ長を提案できませんでした（%s）。既定のバッファで続行します。",
+                FormatHresult(hr).c_str());
+            return;
+        }
+
+        ALLOCATOR_PROPERTIES actual{};
+        if (SUCCEEDED(negotiation->GetAllocatorProperties(&actual))) {
+            const double milliseconds = bytesPerSecond > 0
+                ? (static_cast<double>(actual.cbBuffer) * 1000.0) / static_cast<double>(bytesPerSecond)
+                : 0.0;
+            AudioLog(
+                L"録音デバイスのバッファ: %ld バイト × %ld 個（約 %.0f ms）",
+                actual.cbBuffer,
+                actual.cBuffers,
+                milliseconds);
+        }
+    }
+
     // BufferCB（DirectShow のストリーミングスレッド）から呼ばれる。
     void OnAudioBuffer(BYTE const* data, long length) {
         if (data == nullptr || length <= 0) {
             return;
         }
-        m_bytesReceived.fetch_add(static_cast<uint64_t>(length));
+        const uint64_t previousBytes = m_bytesReceived.fetch_add(static_cast<uint64_t>(length));
+        if (previousBytes == 0) {
+            // デバイスから音声が届き始めたことを、停止する前でもログで確かめられるようにする
+            // （「受信 0.0 KB」の切り分け用）。
+            AudioLog(L"録音デバイスから最初の音声データを受信しました（%ld バイト）", length);
+        }
         const size_t frameBytes =
             static_cast<size_t>(m_sourceChannels) * static_cast<size_t>(m_sourceBytesPerSample);
         if (frameBytes == 0) {
