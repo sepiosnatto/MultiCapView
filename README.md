@@ -121,7 +121,8 @@ USB キャプチャボード（ゲーム機の HDMI 取り込みなど）や Web
   一度紐づければ、通常の **`🔊 音声を出力する` / `🔇 音声を止める`** や `M` キーで ON / OFF できます。
 - 録音デバイスの一覧は **DirectShow の `CLSID_AudioInputDeviceCategory`** から作るので、
   AmarecTV などと同じ並びになります。取り込みも DirectShow（デバイス → SampleGrabber(16bit PCM)
-  → NullRenderer、リファレンスクロックなし）なので、キャプチャボードの音声が確実に出ます。
+  → NullRenderer、既定のリファレンスクロックのまま）で、接続前にバッファ長を 20ms 程度に提案するので、
+  キャプチャボードの音声が低遅延で出ます。
 
 ## ビルド
 
@@ -277,7 +278,10 @@ src/WindowPicker.h, .cpp   キャプチャ可能なウィンドウの列挙と�
   閉じられた判定とプロセスループバック音声は自動的にスキップされます。
 - **キャプチャデバイスの音声（録音デバイス）**: 一覧は DirectShow の `CLSID_AudioInputDeviceCategory`
   で列挙します（AmarecTV と同じ並び）。取り込みも
-  **デバイス → SampleGrabber（16bit PCM）→ NullRenderer** のグラフで、映像と同じくリファレンスクロックを外しています。
+  **デバイス → SampleGrabber（16bit PCM）→ NullRenderer** のグラフで、リファレンスクロックは既定（システムクロック）のまま使います。
+  `SetSyncSource(nullptr)` でクロックを外すと、録音デバイスによってはサンプルの送出が止まり `(受信 0.0 KB)` になるためです
+  （映像側は従来どおりクロックを外しています）。接続前には `IAMBufferNegotiation::SuggestAllocatorProperties` で
+  20ms 程度のバッファ（最低 1024 バイト）を提案し、既定の 500ms 級バッファによる遅れを防ぎます。
   キャプチャピンの `IAMStreamConfig` から 16bit PCM の候補（出力と同じレート・チャンネルを優先）を選んで `SetFormat` し、
   つながらないデバイスでは形式指定を外して受け取り、**こちら側でチャンネル数（モノラルは複製）と
   サンプリング周波数（線形補間）を出力フォーマットへ変換**してからリングへ積みます。
