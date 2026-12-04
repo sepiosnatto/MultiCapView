@@ -472,6 +472,7 @@ ID3D11ShaderResourceView* CaptureSource::CopyPendingFrameLocked(ID3D11DeviceCont
             &sourceBox);
 
         m_aspect = static_cast<float>(copyWidth) / static_cast<float>(copyHeight);
+        m_framesCopied.fetch_add(1, std::memory_order_relaxed);
     }
 
     ClosePendingFrameLocked();
@@ -501,6 +502,20 @@ ID3D11ShaderResourceView* CaptureSource::AcquireLatest(ID3D11DeviceContext* cont
 
     // プールの作り直しは描画スレッド（このスレッド）で行う。
     HandleRecreateRequest();
+
+    // 約 5 秒ごと（60fps なら 300 呼び出し）に状況を 1 行だけ出しておく。
+    // 「映像が出ない」ときの切り分けは、この 1 行で受信・コピーのどこで止まっているかが分かる。
+    ++m_acquireCalls;
+    if ((m_acquireCalls % 300) == 0) {
+        DebugLog(
+            L"状態: 受信 %llu / コピー %llu / テクスチャ失敗 %llu / Recreate 失敗 %llu / pool=%dx%d",
+            static_cast<unsigned long long>(m_framesArrived.load()),
+            static_cast<unsigned long long>(m_framesCopied.load()),
+            static_cast<unsigned long long>(m_textureFailures.load()),
+            static_cast<unsigned long long>(m_recreateFailures.load()),
+            m_poolWidth.load(),
+            m_poolHeight.load());
+    }
 
     return result;
 }

@@ -86,8 +86,12 @@ private:
 
     // 切り分け用のカウンタ（OutputDebugStringW に出す）。
     std::atomic<uint64_t> m_framesArrived{ 0 };
+    std::atomic<uint64_t> m_framesCopied{ 0 };
     std::atomic<uint64_t> m_textureFailures{ 0 };
     std::atomic<uint64_t> m_recreateFailures{ 0 };
+
+    // 描画スレッドだけが触る定期ログ用カウンタ
+    uint64_t m_acquireCalls = 0;
 
     std::atomic<bool> m_stopped{ false };
     std::atomic<bool> m_closed{ false };
