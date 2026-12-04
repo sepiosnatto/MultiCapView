@@ -603,7 +603,51 @@ public:
     SampleRing& Ring() noexcept { return m_ring; }
 
 private:
-    class GrabberCallback;
+    // SampleGrabber のコールバック。InputCapture のメンバ関数の中（OpenGraph / CloseGraph）で
+    // new・保持・Detach するため、使う前に完全型にしておく。
+    // BufferCB だけは InputCapture が完全型になってから外側で定義する（owner->... を呼ぶため）。
+    class GrabberCallback final : public ISampleGrabberCB {
+    public:
+        explicit GrabberCallback(InputCapture* owner) noexcept
+            : m_owner(owner) {}
+
+        void Detach() noexcept { m_owner.store(nullptr, std::memory_order_release); }
+
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** object) override {
+            if (object == nullptr) {
+                return E_POINTER;
+            }
+            if (IsEqualGUID(riid, ds::kIidUnknown) || IsEqualGUID(riid, IID_ISampleGrabberCB)) {
+                *object = static_cast<ISampleGrabberCB*>(this);
+                AddRef();
+                return S_OK;
+            }
+            *object = nullptr;
+            return E_NOINTERFACE;
+        }
+
+        ULONG STDMETHODCALLTYPE AddRef() override {
+            return static_cast<ULONG>(::InterlockedIncrement(&m_refCount));
+        }
+
+        ULONG STDMETHODCALLTYPE Release() override {
+            const LONG remaining = ::InterlockedDecrement(&m_refCount);
+            if (remaining == 0) {
+                delete this;
+            }
+            return static_cast<ULONG>(remaining);
+        }
+
+        HRESULT STDMETHODCALLTYPE SampleCB(double, IMediaSample*) override { return S_OK; }
+
+        HRESULT STDMETHODCALLTYPE BufferCB(double, BYTE* buffer, long length) override;
+
+    private:
+        ~GrabberCallback() = default;
+
+        std::atomic<InputCapture*> m_owner;
+        LONG m_refCount = 1;
+    };
 
     void ThreadMain() {
         const HRESULT comInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -1019,23 +1063,29 @@ private:
             return false;
         }
 
+        // IAMStreamConfig::GetStreamCaps(index, AM_MEDIA_TYPE**, BYTE*)
+        //   第 2 引数に AM_MEDIA_TYPE*（中身と pbFormat は CoTaskMemAlloc）、
+        //   第 3 引数には AUDIO_STREAM_CONFIG_CAPS を書き込むバッファを渡す。
+        std::vector<BYTE> streamCaps(
+            (std::max)(static_cast<size_t>(capabilitySize > 0 ? capabilitySize : 0), sizeof(AUDIO_STREAM_CONFIG_CAPS)), 0);
+
         int bestIndex = -1;
         int bestScore = -1;
         for (int index = 0; index < capabilityCount; ++index) {
-            BYTE* streamCaps = nullptr;
-            AM_MEDIA_TYPE mediaType{};
-            if (FAILED(config->GetStreamCaps(index, &streamCaps, &mediaType))) {
-                if (streamCaps != nullptr) {
-                    CoTaskMemFree(streamCaps);
+            AM_MEDIA_TYPE* mediaType = nullptr;
+            if (FAILED(config->GetStreamCaps(index, &mediaType, streamCaps.data())) || mediaType == nullptr) {
+                if (mediaType != nullptr) {
+                    ds::FreeMediaTypeBlock(*mediaType);
+                    CoTaskMemFree(mediaType);
                 }
                 continue;
             }
             bool usable = false;
             WAVEFORMATEX const* format = nullptr;
-            if (IsEqualGUID(mediaType.formattype, FORMAT_WaveFormatEx) &&
-                mediaType.pbFormat != nullptr &&
-                mediaType.cbFormat >= sizeof(WAVEFORMATEX)) {
-                format = reinterpret_cast<WAVEFORMATEX const*>(mediaType.pbFormat);
+            if (IsEqualGUID(mediaType->formattype, FORMAT_WaveFormatEx) &&
+                mediaType->pbFormat != nullptr &&
+                mediaType->cbFormat >= sizeof(WAVEFORMATEX)) {
+                format = reinterpret_cast<WAVEFORMATEX const*>(mediaType->pbFormat);
                 usable = IsPcm16(format);
             }
             if (usable && format != nullptr) {
@@ -1057,26 +1107,27 @@ private:
                     bestIndex = index;
                 }
             }
-            CoTaskMemFree(streamCaps);
+            ds::FreeMediaTypeBlock(*mediaType);
+            CoTaskMemFree(mediaType);
         }
         if (bestIndex < 0) {
             return false;
         }
 
-        // 選んだ候補をもう一度取り出して SetFormat する（pbFormat は取り出した配列の中にある）。
-        BYTE* streamCaps = nullptr;
-        AM_MEDIA_TYPE mediaType{};
+        // 選んだ候補をもう一度取り出して SetFormat する。
+        AM_MEDIA_TYPE* mediaType = nullptr;
         bool applied = false;
-        if (SUCCEEDED(config->GetStreamCaps(bestIndex, &streamCaps, &mediaType))) {
-            if (SUCCEEDED(config->SetFormat(&mediaType)) &&
-                mediaType.pbFormat != nullptr &&
-                mediaType.cbFormat >= sizeof(WAVEFORMATEX)) {
-                chosen = *reinterpret_cast<WAVEFORMATEX const*>(mediaType.pbFormat);
+        if (SUCCEEDED(config->GetStreamCaps(bestIndex, &mediaType, streamCaps.data())) && mediaType != nullptr) {
+            if (SUCCEEDED(config->SetFormat(mediaType)) &&
+                mediaType->pbFormat != nullptr &&
+                mediaType->cbFormat >= sizeof(WAVEFORMATEX)) {
+                chosen = *reinterpret_cast<WAVEFORMATEX const*>(mediaType->pbFormat);
                 applied = true;
             }
         }
-        if (streamCaps != nullptr) {
-            CoTaskMemFree(streamCaps);
+        if (mediaType != nullptr) {
+            ds::FreeMediaTypeBlock(*mediaType);
+            CoTaskMemFree(mediaType);
         }
         return applied;
     }
@@ -1243,60 +1294,19 @@ private:
     std::vector<float> m_convertScratch;
 };
 
-// SampleGrabber のコールバック（DirectShow のストリーミングスレッドから呼ばれる）。
-class InputCapture::GrabberCallback final : public ISampleGrabberCB {
-public:
-    explicit GrabberCallback(InputCapture* owner) noexcept
-        : m_owner(owner) {}
-
-    void Detach() noexcept { m_owner.store(nullptr, std::memory_order_release); }
-
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** object) override {
-        if (object == nullptr) {
-            return E_POINTER;
-        }
-        if (IsEqualGUID(riid, ds::kIidUnknown) || IsEqualGUID(riid, IID_ISampleGrabberCB)) {
-            *object = static_cast<ISampleGrabberCB*>(this);
-            AddRef();
-            return S_OK;
-        }
-        *object = nullptr;
-        return E_NOINTERFACE;
-    }
-
-    ULONG STDMETHODCALLTYPE AddRef() override {
-        return static_cast<ULONG>(::InterlockedIncrement(&m_refCount));
-    }
-
-    ULONG STDMETHODCALLTYPE Release() override {
-        const LONG remaining = ::InterlockedDecrement(&m_refCount);
-        if (remaining == 0) {
-            delete this;
-        }
-        return static_cast<ULONG>(remaining);
-    }
-
-    HRESULT STDMETHODCALLTYPE SampleCB(double, IMediaSample*) override { return S_OK; }
-
-    HRESULT STDMETHODCALLTYPE BufferCB(double, BYTE* buffer, long length) override {
-        InputCapture* owner = m_owner.load(std::memory_order_acquire);
-        if (owner == nullptr) {
-            return S_OK;
-        }
-        try {
-            owner->OnAudioBuffer(buffer, length);
-        } catch (...) {
-            // 例外を DirectShow のスレッドへ漏らさない
-        }
+// SampleGrabber のコールバック本体（DirectShow のストリーミングスレッドから呼ばれる）。
+HRESULT STDMETHODCALLTYPE InputCapture::GrabberCallback::BufferCB(double, BYTE* buffer, long length) {
+    InputCapture* owner = m_owner.load(std::memory_order_acquire);
+    if (owner == nullptr) {
         return S_OK;
     }
-
-private:
-    ~GrabberCallback() = default;
-
-    std::atomic<InputCapture*> m_owner;
-    LONG m_refCount = 1;
-};
+    try {
+        owner->OnAudioBuffer(buffer, length);
+    } catch (...) {
+        // 例外を DirectShow のスレッドへ漏らさない
+    }
+    return S_OK;
+}
 
 // 接続中の録音デバイス（DirectShow の CLSID_AudioInputDeviceCategory）を列挙する。
 // AmarecTV などと同じ一覧になるので、キャプチャボードの音声を選び間違えにくい。

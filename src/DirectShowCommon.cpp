@@ -1,6 +1,10 @@
 // MultiCapView (MCV) - DirectShow の共通定義とヘルパー実装
 #include "DirectShowCommon.h"
 
+// VIDEOINFOHEADER2（FORMAT_VideoInfo2 の形式）は dvdmedia.h にある。
+// dshow.h からは入らないので、この .cpp だけで読み込む（ヘッダーは変えない）。
+#include <dvdmedia.h>
+
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -416,50 +420,55 @@ HRESULT ConfigureVideoFormat(
     bool fallbackFound = false;
     uint64_t fallbackArea = UINT64_MAX;
 
+    // IAMStreamConfig::GetStreamCaps(index, AM_MEDIA_TYPE**, BYTE*)
+    //   第 2 引数 … AM_MEDIA_TYPE* を受け取る（中身と pbFormat は CoTaskMemAlloc で確保される）
+    //   第 3 引数 … 形式のケーパビリティ（VIDEO_STREAM_CONFIG_CAPS）を書き込むバッファ。
+    //               GetNumberOfCapabilities が返したサイズぶんを呼び出し側で用意する。
+    std::vector<BYTE> streamCaps(
+        (std::max)(static_cast<size_t>(capabilitySize > 0 ? capabilitySize : 0), sizeof(VIDEO_STREAM_CONFIG_CAPS)), 0);
+
     for (int index = 0; index < capabilityCount; ++index) {
-        BYTE* streamCaps = nullptr;
-        AM_MEDIA_TYPE mediaType{};
-        if (FAILED(config->GetStreamCaps(index, &streamCaps, &mediaType))) {
-            if (streamCaps != nullptr) {
-                CoTaskMemFree(streamCaps);
+        AM_MEDIA_TYPE* mediaType = nullptr;
+        if (FAILED(config->GetStreamCaps(index, &mediaType, streamCaps.data())) || mediaType == nullptr) {
+            if (mediaType != nullptr) {
+                FreeMediaTypeBlock(*mediaType);
+                CoTaskMemFree(mediaType);
             }
             continue;
         }
-        // mediaType.pbFormat は streamCaps の中を指している。解放するのは streamCaps だけ。
 
         VideoFormatInfo format;
-        if (!ReadVideoInfo(mediaType, format)) {
-            CoTaskMemFree(streamCaps);
-            continue;
-        }
+        if (ReadVideoInfo(*mediaType, format)) {
+            const int rank = VideoSubtypeLatencyRank(mediaType->subtype);
+            const uint64_t area = static_cast<uint64_t>(format.width) * static_cast<uint64_t>(format.height);
+            const uint64_t fpsMilli = (format.fpsMilli != 0) ? format.fpsMilli : 30000ull;
+            // 圧縮形式は実効 FPS を 0.7 倍に見積もる（同じ解像度・FPS なら非圧縮を選ぶ）
+            const uint64_t score = fpsMilli * static_cast<uint64_t>(rank >= 2 ? 700u : 1000u);
 
-        const int rank = VideoSubtypeLatencyRank(mediaType.subtype);
-        const uint64_t area = static_cast<uint64_t>(format.width) * static_cast<uint64_t>(format.height);
-        const uint64_t fpsMilli = (format.fpsMilli != 0) ? format.fpsMilli : 30000ull;
-        // 圧縮形式は実効 FPS を 0.7 倍に見積もる（同じ解像度・FPS なら非圧縮を選ぶ）
-        const uint64_t score = fpsMilli * static_cast<uint64_t>(rank >= 2 ? 700u : 1000u);
-
-        if (format.width <= 1920 && format.height <= 1080) {
-            const bool better =
-                !bestFound ||
-                area > bestArea ||
-                (area == bestArea && score > bestScore) ||
-                (area == bestArea && score == bestScore && rank < bestRank);
-            if (better) {
-                bestArea = area;
-                bestScore = score;
-                bestRank = rank;
-                bestFound = true;
-                RememberFormat(mediaType, best, bestFormat);
+            if (format.width <= 1920 && format.height <= 1080) {
+                const bool better =
+                    !bestFound ||
+                    area > bestArea ||
+                    (area == bestArea && score > bestScore) ||
+                    (area == bestArea && score == bestScore && rank < bestRank);
+                if (better) {
+                    bestArea = area;
+                    bestScore = score;
+                    bestRank = rank;
+                    bestFound = true;
+                    RememberFormat(*mediaType, best, bestFormat);
+                }
+            } else if (area < fallbackArea) {
+                // 1920x1080 以下が 1 つも無いデバイス（4K のみなど）のための保険
+                fallbackArea = area;
+                fallbackFound = true;
+                RememberFormat(*mediaType, fallback, fallbackFormat);
             }
-        } else if (area < fallbackArea) {
-            // 1920x1080 以下が 1 つも無いデバイス（4K のみなど）のための保険
-            fallbackArea = area;
-            fallbackFound = true;
-            RememberFormat(mediaType, fallback, fallbackFormat);
         }
 
-        CoTaskMemFree(streamCaps);
+        // mediaType と pbFormat は GetStreamCaps が確保したものなので、ここで返す。
+        FreeMediaTypeBlock(*mediaType);
+        CoTaskMemFree(mediaType);
     }
 
     if (!bestFound && fallbackFound) {
