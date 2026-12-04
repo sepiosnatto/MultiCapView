@@ -902,7 +902,16 @@ private:
         double levelBefore = 0.0;
         const HRESULT getLevelResult = mixer->get_MixLevel(&levelBefore);
         const HRESULT enableResult = mixer->put_Enable(TRUE);
-        const HRESULT levelResult = mixer->put_MixLevel(1.0);
+
+        // put_MixLevel は、レベルが 0（完全なミュート）のときだけ呼ぶ。
+        // すでに 1.0 のデバイスに呼ぶと AUDIOSES.DLL から E_INVALIDARG (0x80070057) が
+        // 返ることがあり、ログがエラーで埋まるだけで意味が無いため。
+        HRESULT levelResult = S_FALSE;
+        bool levelAdjusted = false;
+        if (SUCCEEDED(getLevelResult) && levelBefore <= 0.0) {
+            levelResult = mixer->put_MixLevel(1.0);
+            levelAdjusted = true;
+        }
 
         wchar_t enabledText[16]{};
         if (FAILED(getEnableResult)) {
@@ -918,12 +927,14 @@ private:
         }
 
         AudioLog(
-            L"録音デバイスの入力ミキサー（%s）: 元は 有効=%s / レベル=%s → put_Enable(TRUE)=%s / put_MixLevel(1.0)=%s",
+            L"録音デバイスの入力ミキサー（%s）: 元は 有効=%s / レベル=%s → put_Enable(TRUE)=%s / %s",
             target,
             enabledText,
             levelText,
             FormatHresult(enableResult).c_str(),
-            FormatHresult(levelResult).c_str());
+            levelAdjusted
+                ? (std::wstring(L"put_MixLevel(1.0)=") + FormatHresult(levelResult)).c_str()
+                : L"put_MixLevel は省略（レベルが 0 ではないため）");
     }
 
     // 録音デバイスの入力ピン（とフィルタ本体）が持つ IAMAudioInputMixer を有効にする。
@@ -1110,7 +1121,8 @@ private:
         EnableAudioInputPins(m_sourceFilter.get());
         LogCrossbarRouting();
 
-        // 4) 音声形式を決める。既定の形式がそのまま使える PCM なら、デバイスには何も要求せず既定のまま使う。
+        // 4) 音声形式を決める。AmarecTV と同じ 96000 Hz / 16bit / 2ch が候補にあればそれを要求し、
+        //    無いデバイス（普通のマイクなど）は既定の形式が使えるならそのまま使う。
         //    変える必要があるときだけ 16bit PCM（出力に近いレート・チャンネル）を要求する。
         const bool formatSet = SelectAndSetAudioFormat(capturePin.get(), m_targetRate, m_targetChannels, m_chosenFormat);
         if (!formatSet) {
@@ -1387,8 +1399,10 @@ private:
     }
 
     // 録音デバイスの音声形式を決める。
-    //   既定の形式がそのまま使える非圧縮 PCM なら SetFormat は呼ばず、その既定のまま使う（何も変えない）。
-    //   既定が読めない・非 PCM・扱えないレート/チャンネル数のときだけ、候補から 16bit PCM を選んで SetFormat する。
+    //   AmarecTV と同じ 96000 Hz / 16bit / 2ch が候補にあるデバイスは、96000 Hz を SetFormat で要求する。
+    //   （MiraBox 系の USB キャプチャは 96000 Hz でないと音声が届かないことがある）
+    //   96000 Hz が無いデバイス（普通のマイクなど）は、従来どおり「既定の形式が使えるならそのまま」
+    //   「使えないときだけ 16bit PCM（出力に近いレート）を要求する」。
     //   成功したら chosen に使う形式が入る。
     bool SelectAndSetAudioFormat(IPin* pin, DWORD preferredRate, WORD preferredChannels, WAVEFORMATEX& chosen) {
         if (!pin) {
@@ -1396,62 +1410,54 @@ private:
         }
 
         // 形式を「変えたかどうか」を後でログに出すため、指定前の形式（ピンが名乗っている既定）を読む。
-        // MS2109 / MiraBox 系の USB キャプチャは、SetFormat で形式を変えると無音になることがあるので、
-        // 実際に変わったかをログで確かめられるようにする。
         // あわせて、既定の形式がそのまま使える PCM かどうかの判定にも使うため、生データごと読む。
         WAVEFORMATEX before{};
         std::vector<BYTE> beforeBlock;
         const bool hasBefore = ReadPreferredFormatBlock(pin, beforeBlock);
+        bool defaultIsFloat = false;
+        WORD defaultBits = 0;
+        bool defaultUsable = false;
         if (hasBefore) {
             std::memcpy(&before, beforeBlock.data(), sizeof(WAVEFORMATEX));
             AudioLog(L"録音デバイスの指定前の音声形式: %s", FormatDescription(before).c_str());
+
+            if (ReadPcmInfo(beforeBlock, defaultIsFloat, defaultBits) &&
+                before.nChannels >= 1 && before.nChannels <= 2 &&
+                before.nSamplesPerSec >= 8000u && before.nSamplesPerSec <= 192000u &&
+                before.nBlockAlign != 0 && before.nAvgBytesPerSec != 0) {
+                // 変換側（ReadConnectedFormat）が扱えるサンプル幅は 8/16/24/32bit の整数と 32bit float。
+                defaultUsable = defaultIsFloat
+                    ? (defaultBits == 32)
+                    : (defaultBits == 8 || defaultBits == 16 || defaultBits == 24 || defaultBits == 32);
+            }
         } else {
             AudioLog(L"録音デバイスの指定前の音声形式（GetFormat）を取得できませんでした。");
         }
 
-        // 既定の形式が、変換側でもそのまま受け取れる非圧縮 PCM なら、SetFormat を一切呼ばずに既定のまま使う。
-        //   MS2109 / MiraBox 系（デジタル オーディオ インターフェイス）の USB キャプチャは、
-        //   既定の 44100 Hz を SetFormat で 48000 Hz に変えると、グラフは動いても音声が 0 バイトのまま
-        //   届かなくなることがある（実機で「受信 0.0 KB」）。
-        //   AudioMixer 側は m_needsConvert で 44100 Hz → 48000 Hz のリサンプルを自分で行えるので、
-        //   デバイス側のレートをわざわざ 48000 Hz へ変える必要はない。
-        bool defaultIsFloat = false;
-        WORD defaultBits = 0;
-        if (hasBefore && ReadPcmInfo(beforeBlock, defaultIsFloat, defaultBits) &&
-            before.nChannels >= 1 && before.nChannels <= 2 &&
-            before.nSamplesPerSec >= 8000u && before.nSamplesPerSec <= 192000u &&
-            before.nBlockAlign != 0 && before.nAvgBytesPerSec != 0) {
-            // 変換側（ReadConnectedFormat）が扱えるサンプル幅は 8/16/24/32bit の整数と 32bit float。
-            const bool mixerCanRead = defaultIsFloat
-                ? (defaultBits == 32)
-                : (defaultBits == 8 || defaultBits == 16 || defaultBits == 24 || defaultBits == 32);
-            if (mixerCanRead) {
-                chosen = before;
-                if (chosen.wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
-                    // 拡張部分は持ち回らないので、等価な基本形式（PCM / float）に直して渡す。
-                    chosen.wFormatTag = defaultIsFloat ? WAVE_FORMAT_IEEE_FLOAT : WAVE_FORMAT_PCM;
-                    chosen.cbSize = 0;
-                }
-                AudioLog(
-                    L"録音デバイスの指定前の形式がすでに有効なため SetFormat を省略: %s",
-                    FormatDescription(chosen).c_str());
-                return true;
+        // 既定の形式のまま使う（デバイスには何も要求しない）。
+        auto keepDefaultFormat = [&]() {
+            chosen = before;
+            if (chosen.wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
+                // 拡張部分は持ち回らないので、等価な基本形式（PCM / float）に直して渡す。
+                chosen.wFormatTag = defaultIsFloat ? WAVE_FORMAT_IEEE_FLOAT : WAVE_FORMAT_PCM;
+                chosen.cbSize = 0;
             }
             AudioLog(
-                L"録音デバイスの指定前の形式は PCM ですが %u bit は変換側で扱えないため、16bit PCM を要求します。",
-                static_cast<unsigned>(defaultBits));
-        }
+                L"録音デバイスの指定前の形式がすでに有効なため SetFormat を省略: %s",
+                FormatDescription(chosen).c_str());
+            return true;
+        };
 
         winrt::com_ptr<IAMStreamConfig> config;
         if (FAILED(pin->QueryInterface(IID_IAMStreamConfig, config.put_void())) || !config) {
             AudioLog(L"録音デバイスの出力ピンに IAMStreamConfig がありません（形式は指定せず既定で使います）。");
-            return false;
+            return defaultUsable ? keepDefaultFormat() : false;
         }
         int capabilityCount = 0;
         int capabilitySize = 0;
         if (FAILED(config->GetNumberOfCapabilities(&capabilityCount, &capabilitySize)) || capabilityCount <= 0) {
             AudioLog(L"録音デバイスの音声形式の候補（GetNumberOfCapabilities）を取得できませんでした。");
-            return false;
+            return defaultUsable ? keepDefaultFormat() : false;
         }
         AudioLog(L"録音デバイスの音声形式の候補: %d 個", capabilityCount);
 
@@ -1463,6 +1469,8 @@ private:
 
         int bestIndex = -1;
         int bestScore = -1;
+        int best96kIndex = -1;
+        int best96kScore = -1;
         for (int index = 0; index < capabilityCount; ++index) {
             AM_MEDIA_TYPE* mediaType = nullptr;
             if (FAILED(config->GetStreamCaps(index, &mediaType, streamCaps.data())) || mediaType == nullptr) {
@@ -1472,72 +1480,126 @@ private:
                 }
                 continue;
             }
-            bool usable = false;
-            WAVEFORMATEX const* format = nullptr;
             if (IsEqualGUID(mediaType->formattype, FORMAT_WaveFormatEx) &&
                 mediaType->pbFormat != nullptr &&
                 mediaType->cbFormat >= sizeof(WAVEFORMATEX)) {
-                format = reinterpret_cast<WAVEFORMATEX const*>(mediaType->pbFormat);
-                usable = IsPcm16(format);
-            }
-            if (usable && format != nullptr) {
-                int score = 0;
-                if (format->nSamplesPerSec == preferredRate) {
-                    score += 10;
-                } else if (format->nSamplesPerSec == 48000) {
-                    score += 5;
-                } else if (format->nSamplesPerSec == 44100) {
-                    score += 3;
-                }
-                if (format->nChannels == preferredChannels) {
-                    score += 10;
-                } else if (format->nChannels == 2) {
-                    score += 5;
-                }
-                if (score > bestScore) {
-                    bestScore = score;
-                    bestIndex = index;
+                WAVEFORMATEX const* format = reinterpret_cast<WAVEFORMATEX const*>(mediaType->pbFormat);
+                if (IsPcm16(format)) {
+                    const int score = AudioFormatScore(*format, preferredRate, preferredChannels);
+                    AudioLog(L"音声形式の候補[%d]: %s（%d 点）", index, FormatDescription(*format).c_str(), score);
+                    if (score > bestScore) {
+                        bestScore = score;
+                        bestIndex = index;
+                    }
+                    // 96000 Hz は 2ch（できれば出力と同じチャンネル数）のものだけを優先候補にする。
+                    // （モノラルの 96000 Hz しか無いデバイスは、ステレオの既定形式をそのまま使う）
+                    if (format->nSamplesPerSec == 96000u &&
+                        (format->nChannels == preferredChannels || format->nChannels == 2) &&
+                        score > best96kScore) {
+                        best96kScore = score;
+                        best96kIndex = index;
+                    }
                 }
             }
             ds::FreeMediaTypeBlock(*mediaType);
             CoTaskMemFree(mediaType);
         }
+
+        // 1) AmarecTV と同じ 96000 Hz（16bit / 2ch）が候補にあれば、それを優先して設定する。
+        //    （44100 Hz のままだと音声が 1 バイトも届かない USB キャプチャがある）
+        if (best96kIndex >= 0) {
+            if (ApplyAudioFormat(pin, config.get(), best96kIndex, streamCaps, before, hasBefore, chosen)) {
+                return true;
+            }
+            AudioLog(L"録音デバイスに 96000 Hz の形式を設定できませんでした。別の形式を試します。");
+        }
+
+        // 2) 96000 Hz が無い（設定できない）デバイスは、既定の形式が使えるならそのまま使う。
+        //    MS2109 / MiraBox 系は SetFormat でレートを変えると無音になることがあるので、
+        //    既定が PCM なら触らない。44100 → 48000 の変換は AudioMixer 側で行える。
+        if (defaultUsable) {
+            return keepDefaultFormat();
+        }
+        if (hasBefore) {
+            AudioLog(
+                L"録音デバイスの指定前の形式はそのまま使えないため、16bit PCM を要求します（既定 %u bit / %lu Hz）。",
+                static_cast<unsigned>(defaultBits),
+                static_cast<unsigned long>(before.nSamplesPerSec));
+        }
+
+        // 3) 既定の形式が使えないデバイスだけ、16bit PCM（できれば 48000 Hz / 2ch）を要求する。
         if (bestIndex < 0) {
             AudioLog(L"録音デバイスの形式候補に 16bit PCM がありませんでした。");
             return false;
         }
+        return ApplyAudioFormat(pin, config.get(), bestIndex, streamCaps, before, hasBefore, chosen);
+    }
 
-        // 選んだ候補をもう一度取り出して SetFormat する。
+    // 音声形式の点数。96000 Hz を最優先にし、次に出力フォーマットに近いレート、
+    // 次にチャンネル数を優先する（AmarecTV と同じ 96000 Hz / 16bit / 2ch で開くため）。
+    static int AudioFormatScore(WAVEFORMATEX const& format, DWORD preferredRate, WORD preferredChannels) {
+        int rateScore = 1;
+        if (format.nSamplesPerSec == 96000u) {
+            rateScore = 40;
+        } else if (format.nSamplesPerSec == preferredRate) {
+            rateScore = 20;
+        } else if (format.nSamplesPerSec == 48000u) {
+            rateScore = 12;
+        } else if (format.nSamplesPerSec == 44100u) {
+            rateScore = 6;
+        }
+
+        int channelScore = 1;
+        if (format.nChannels == preferredChannels) {
+            channelScore = 8;
+        } else if (format.nChannels == 2) {
+            channelScore = 4;
+        }
+        return rateScore * 100 + channelScore;
+    }
+
+    // 候補（GetStreamCaps の index）の形式を SetFormat し、受け入れた形式を chosen に入れる。
+    bool ApplyAudioFormat(
+        IPin* pin,
+        IAMStreamConfig* config,
+        int index,
+        std::vector<BYTE>& streamCaps,
+        WAVEFORMATEX const& before,
+        bool hasBefore,
+        WAVEFORMATEX& chosen) {
         AM_MEDIA_TYPE* mediaType = nullptr;
+        if (FAILED(config->GetStreamCaps(index, &mediaType, streamCaps.data())) || mediaType == nullptr) {
+            return false;
+        }
+
+        WAVEFORMATEX requested{};
         bool applied = false;
-        if (SUCCEEDED(config->GetStreamCaps(bestIndex, &mediaType, streamCaps.data())) && mediaType != nullptr) {
-            if (SUCCEEDED(config->SetFormat(mediaType)) &&
-                mediaType->pbFormat != nullptr &&
-                mediaType->cbFormat >= sizeof(WAVEFORMATEX)) {
-                chosen = *reinterpret_cast<WAVEFORMATEX const*>(mediaType->pbFormat);
+        if (mediaType->pbFormat != nullptr && mediaType->cbFormat >= sizeof(WAVEFORMATEX)) {
+            requested = *reinterpret_cast<WAVEFORMATEX const*>(mediaType->pbFormat);
+            if (SUCCEEDED(config->SetFormat(mediaType))) {
+                chosen = requested;
                 applied = true;
             }
         }
-        if (mediaType != nullptr) {
-            ds::FreeMediaTypeBlock(*mediaType);
-            CoTaskMemFree(mediaType);
+        ds::FreeMediaTypeBlock(*mediaType);
+        CoTaskMemFree(mediaType);
+        if (!applied) {
+            return false;
         }
 
-        if (applied) {
-            const bool sameAsBefore = hasBefore && IsSameAudioFormat(before, chosen);
+        AudioLog(
+            L"録音デバイスの音声形式を設定: %s（指定前の形式から%s）",
+            FormatDescription(chosen).c_str(),
+            (hasBefore && IsSameAudioFormat(before, chosen)) ? L"変更なし" : L"変更あり");
+
+        // 参考: SetFormat 直後にピンが名乗る形式（要求と違う形式に丸められるデバイスがある）。
+        WAVEFORMATEX afterSet{};
+        if (ReadPreferredFormat(pin, afterSet) && !IsSameAudioFormat(chosen, afterSet)) {
             AudioLog(
-                L"録音デバイスの音声形式を設定: %s（指定前の形式から%s）",
-                FormatDescription(chosen).c_str(),
-                sameAsBefore ? L"変更なし" : L"変更あり");
-            // 参考: SetFormat 直後にピンが名乗る形式（要求と違う形式に丸められるデバイスがある）。
-            WAVEFORMATEX afterSet{};
-            if (ReadPreferredFormat(pin, afterSet) && !IsSameAudioFormat(chosen, afterSet)) {
-                AudioLog(
-                    L"録音デバイスの SetFormat 直後の形式: %s（要求した形式と異なります）",
-                    FormatDescription(afterSet).c_str());
-            }
+                L"録音デバイスの SetFormat 直後の形式: %s（要求した形式と異なります）",
+                FormatDescription(afterSet).c_str());
         }
-        return applied;
+        return true;
     }
 
     // 16bit PCM（WAVE_FORMAT_PCM / WAVE_FORMAT_EXTENSIBLE + PCM）か。

@@ -154,6 +154,97 @@ bool ReadVideoInfo(AM_MEDIA_TYPE const& mediaType, VideoFormatInfo& info) {
     return true;
 }
 
+// 同じ解像度・FPS のときの形式の好み（大きいほど選ばれやすい）。
+//   1080p では MJPG を優先する。非圧縮の 1080p60（YUY2 なら 1 秒あたり約 250MB）は
+//   USB の帯域を使い切り、同じ USB の音声エンドポイントが止まることがある
+//   （MiraBox で音声が「受信 0.0 KB」になった原因）。AmarecTV も 1080p60 は MJPG を使う。
+//   720p 以下は非圧縮（RGB32 / YUY2 など）を優先し、MJPEG デコードぶんの遅れを避ける。
+int SubtypePreference(REFGUID subtype, uint64_t area) {
+    const bool hd = area >= 1920ull * 1080ull;
+    const bool compressed = IsEqualGUID(subtype, MEDIASUBTYPE_MJPG);
+    const bool uncompressed = VideoSubtypeLatencyRank(subtype) <= 1;
+    if (hd) {
+        return compressed ? 3 : (uncompressed ? 2 : 1);
+    }
+    return compressed ? 1 : (uncompressed ? 3 : 2);
+}
+
+// 映像形式の比較用スコア。
+struct VideoChoiceScore {
+    uint64_t area = 0;               // 総画素数（大きいほど良い）
+    unsigned long long fpsMilli = 0; // その形式で出せる最大 FPS（ミリ fps）
+    int subtypePreference = 0;       // 同じ解像度・FPS のときの形式の好み
+    int subtypeRank = 99;            // 最終的な同点処理（遅延の少ない順）
+};
+
+// candidate のほうが良い形式なら true。解像度が同じなら FPS、FPS も同じなら形式の好みで決める。
+// （以前は圧縮形式の FPS を 0.7 倍に見積もっていたため、30fps の非圧縮が 60fps の MJPG に
+//   勝つことがあった。60fps を優先するために、圧縮・非圧縮で FPS を割り引かない。）
+bool IsBetterChoice(VideoChoiceScore const& candidate, VideoChoiceScore const& current) {
+    if (candidate.area != current.area) {
+        return candidate.area > current.area;
+    }
+    if (candidate.fpsMilli != current.fpsMilli) {
+        return candidate.fpsMilli > current.fpsMilli;
+    }
+    if (candidate.subtypePreference != current.subtypePreference) {
+        return candidate.subtypePreference > current.subtypePreference;
+    }
+    return candidate.subtypeRank < current.subtypeRank;
+}
+
+// 狙う FPS の上限。1080p120 のような形式は USB の帯域を食うだけで、
+// AmarecTV の設定（60fps）とも揃わないので、60fps を上限として扱う。
+constexpr unsigned long long kMaxTargetFpsMilli = 60000;
+
+// VIDEO_STREAM_CONFIG_CAPS の MinFrameInterval（その形式で出せる最短のフレーム間隔）から
+// 最大 FPS（ミリ fps）を求める。AM_MEDIA_TYPE の AvgTimePerFrame が 30fps のままでも、
+// この範囲で 60fps を指定できるデバイスがある（AmarecTV の形式一覧はこちらを使っている）。
+unsigned long long MaxFpsMilliFromCaps(VIDEO_STREAM_CONFIG_CAPS const& caps) {
+    if (caps.MinFrameInterval <= 0) {
+        return 0;
+    }
+    constexpr REFERENCE_TIME kLongestInterval = 10 * 10000000ll; // 10 秒（= 0.1fps）より長いものは無視
+    if (caps.MinFrameInterval > kLongestInterval) {
+        return 0;
+    }
+    return 10000000ull * 1000ull / static_cast<unsigned long long>(caps.MinFrameInterval);
+}
+
+// AM_MEDIA_TYPE の AvgTimePerFrame（VIDEOINFOHEADER / VIDEOINFOHEADER2）へのポインタ。
+REFERENCE_TIME* AvgTimePerFramePtr(AM_MEDIA_TYPE& mediaType) {
+    if (IsEqualGUID(mediaType.formattype, FORMAT_VideoInfo2)) {
+        if (mediaType.pbFormat != nullptr && mediaType.cbFormat >= sizeof(VIDEOINFOHEADER2)) {
+            return &reinterpret_cast<VIDEOINFOHEADER2*>(mediaType.pbFormat)->AvgTimePerFrame;
+        }
+    } else if (IsEqualGUID(mediaType.formattype, FORMAT_VideoInfo)) {
+        if (mediaType.pbFormat != nullptr && mediaType.cbFormat >= sizeof(VIDEOINFOHEADER)) {
+            return &reinterpret_cast<VIDEOINFOHEADER*>(mediaType.pbFormat)->AvgTimePerFrame;
+        }
+    }
+    return nullptr;
+}
+
+// 選んだ形式に、その FPS を要求する（AvgTimePerFrame を書き換える）。
+// 書き換えたら true。元の値は originalInterval に返す（SetFormat が通らないときに戻すため）。
+bool RequestFrameRate(AM_MEDIA_TYPE& mediaType, unsigned long long fpsMilli, REFERENCE_TIME& originalInterval) {
+    originalInterval = 0;
+    if (fpsMilli == 0) {
+        return false;
+    }
+    REFERENCE_TIME* slot = AvgTimePerFramePtr(mediaType);
+    if (slot == nullptr) {
+        return false;
+    }
+    originalInterval = *slot;
+    const REFERENCE_TIME target = static_cast<REFERENCE_TIME>(10000000ull * 1000ull / fpsMilli);
+    if (target <= 0 || (*slot != 0 && target >= *slot)) {
+        return false; // すでに同じか、より低い FPS は要求しない
+    }
+    *slot = target;
+    return true;
+}
+
 // 選んだ形式を覚えておく（pbFormat は scc の中を指しているので、自前の配列へ複製する）。
 void RememberFormat(
     AM_MEDIA_TYPE const& source,
@@ -411,14 +502,12 @@ HRESULT ConfigureVideoFormat(
     AM_MEDIA_TYPE best{};
     std::vector<BYTE> bestFormat;
     bool bestFound = false;
-    uint64_t bestArea = 0;
-    uint64_t bestScore = 0;
-    int bestRank = 99;
+    VideoChoiceScore bestScore;
 
     AM_MEDIA_TYPE fallback{};
     std::vector<BYTE> fallbackFormat;
     bool fallbackFound = false;
-    uint64_t fallbackArea = UINT64_MAX;
+    VideoChoiceScore fallbackScore;
 
     // IAMStreamConfig::GetStreamCaps(index, AM_MEDIA_TYPE**, BYTE*)
     //   第 2 引数 … AM_MEDIA_TYPE* を受け取る（中身と pbFormat は CoTaskMemAlloc で確保される）
@@ -439,30 +528,46 @@ HRESULT ConfigureVideoFormat(
 
         VideoFormatInfo format;
         if (ReadVideoInfo(*mediaType, format)) {
-            const int rank = VideoSubtypeLatencyRank(mediaType->subtype);
-            const uint64_t area = static_cast<uint64_t>(format.width) * static_cast<uint64_t>(format.height);
-            const uint64_t fpsMilli = (format.fpsMilli != 0) ? format.fpsMilli : 30000ull;
-            // 圧縮形式は実効 FPS を 0.7 倍に見積もる（同じ解像度・FPS なら非圧縮を選ぶ）
-            const uint64_t score = fpsMilli * static_cast<uint64_t>(rank >= 2 ? 700u : 1000u);
+            // その形式で出せる最大 FPS。AvgTimePerFrame が 30fps のままでも、
+            // ケーパビリティの MinFrameInterval が 60fps を許しているデバイスがある。
+            auto const& caps = *reinterpret_cast<VIDEO_STREAM_CONFIG_CAPS const*>(streamCaps.data());
+            const unsigned long long capsFps = MaxFpsMilliFromCaps(caps);
+            const unsigned long long nominalFps = format.fpsMilli;
+            const unsigned long long maxFps = (std::max)(nominalFps, capsFps);
+
+            VideoChoiceScore choice;
+            choice.area = static_cast<uint64_t>(format.width) * static_cast<uint64_t>(format.height);
+            choice.fpsMilli = (maxFps == 0) ? 30000ull : (std::min)(maxFps, kMaxTargetFpsMilli);
+            choice.subtypePreference = SubtypePreference(mediaType->subtype, choice.area);
+            choice.subtypeRank = VideoSubtypeLatencyRank(mediaType->subtype);
+
+            DebugLog(
+                L"形式候補[%d]: %s %dx%d / %.3f fps（AvgTimePerFrame %.3f fps / ケーパビリティ最大 %.3f fps）",
+                index,
+                VideoSubtypeName(mediaType->subtype),
+                format.width,
+                format.height,
+                static_cast<double>(choice.fpsMilli) / 1000.0,
+                static_cast<double>(nominalFps) / 1000.0,
+                static_cast<double>(capsFps) / 1000.0);
 
             if (format.width <= 1920 && format.height <= 1080) {
-                const bool better =
-                    !bestFound ||
-                    area > bestArea ||
-                    (area == bestArea && score > bestScore) ||
-                    (area == bestArea && score == bestScore && rank < bestRank);
-                if (better) {
-                    bestArea = area;
-                    bestScore = score;
-                    bestRank = rank;
+                if (!bestFound || IsBetterChoice(choice, bestScore)) {
+                    bestScore = choice;
                     bestFound = true;
                     RememberFormat(*mediaType, best, bestFormat);
                 }
-            } else if (area < fallbackArea) {
-                // 1920x1080 以下が 1 つも無いデバイス（4K のみなど）のための保険
-                fallbackArea = area;
-                fallbackFound = true;
-                RememberFormat(*mediaType, fallback, fallbackFormat);
+            } else {
+                // 1920x1080 以下が 1 つも無いデバイス（4K のみなど）のための保険。
+                // 小さい解像度 → FPS → 形式の好み、の順に選ぶ。
+                const bool smaller = !fallbackFound || choice.area < fallbackScore.area;
+                const bool betterAtSameArea =
+                    fallbackFound && choice.area == fallbackScore.area && IsBetterChoice(choice, fallbackScore);
+                if (smaller || betterAtSameArea) {
+                    fallbackScore = choice;
+                    fallbackFound = true;
+                    RememberFormat(*mediaType, fallback, fallbackFormat);
+                }
             }
         }
 
@@ -476,23 +581,70 @@ HRESULT ConfigureVideoFormat(
         bestFormat = std::move(fallbackFormat);
         best.pbFormat = bestFormat.empty() ? nullptr : bestFormat.data();
         bestFound = true;
+        bestScore = fallbackScore;
     }
     if (!bestFound) {
         return S_FALSE;
     }
 
-    VideoFormatInfo chosen;
-    if (ReadVideoInfo(best, chosen)) {
-        chosenSubtype = best.subtype;
-        chosenWidth = chosen.width;
-        chosenHeight = chosen.height;
-        chosenFpsMilli = chosen.fpsMilli;
+    // 候補の AvgTimePerFrame が 30fps のままでも、ケーパビリティが 60fps を許していれば
+    // 60fps を要求する（AmarecTV と同じ 1920x1080 / 60fps で開くため）。
+    REFERENCE_TIME originalInterval = 0;
+    bool frameRateRaised = RequestFrameRate(best, bestScore.fpsMilli, originalInterval);
+
+    HRESULT setResult = config->SetFormat(&best);
+    if (FAILED(setResult) && frameRateRaised) {
+        // FPS の指定を受け付けないデバイスは、候補そのままの形式で設定し直す。
+        DebugLog(
+            L"%.3f fps を要求した形式を設定できませんでした (0x%08X)。候補そのままの形式で設定します。",
+            static_cast<double>(bestScore.fpsMilli) / 1000.0,
+            static_cast<unsigned int>(setResult));
+        if (originalInterval > 0) {
+            if (REFERENCE_TIME* slot = AvgTimePerFramePtr(best)) {
+                *slot = originalInterval;
+            }
+            frameRateRaised = false;
+            setResult = config->SetFormat(&best);
+        }
+    }
+    if (FAILED(setResult)) {
+        return setResult;
     }
 
-    hr = config->SetFormat(&best);
-    if (FAILED(hr)) {
-        return hr;
+    VideoFormatInfo chosen;
+    if (!ReadVideoInfo(best, chosen)) {
+        return VFW_E_INVALIDMEDIATYPE;
     }
+    chosenSubtype = best.subtype;
+    chosenWidth = chosen.width;
+    chosenHeight = chosen.height;
+    chosenFpsMilli = chosen.fpsMilli;
+
+    DebugLog(
+        L"映像形式を選択: %s %dx%d / %.3f fps（候補 %d 個%s）",
+        VideoSubtypeName(chosenSubtype),
+        chosenWidth,
+        chosenHeight,
+        static_cast<double>(chosenFpsMilli) / 1000.0,
+        capabilityCount,
+        frameRateRaised ? L" / ケーパビリティの最大 FPS を指定" : L"");
+
+    // デバイスが要求どおりの形式を受け入れたか（丸めるデバイスもある）をログに残す。
+    AM_MEDIA_TYPE* applied = nullptr;
+    if (SUCCEEDED(config->GetFormat(&applied)) && applied != nullptr) {
+        VideoFormatInfo appliedInfo;
+        if (ReadVideoInfo(*applied, appliedInfo)) {
+            DebugLog(
+                L"SetFormat 後の形式: %s %dx%d / %.3f fps",
+                VideoSubtypeName(applied->subtype),
+                appliedInfo.width,
+                appliedInfo.height,
+                static_cast<double>(appliedInfo.fpsMilli) / 1000.0);
+        }
+        FreeMediaTypeBlock(*applied);
+        CoTaskMemFree(applied);
+    }
+
     return S_OK;
 }
 

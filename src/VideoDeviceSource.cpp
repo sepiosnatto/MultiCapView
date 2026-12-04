@@ -11,6 +11,8 @@
 #include "VideoDeviceSource.h"
 
 #include <objbase.h>
+// VIDEOINFOHEADER2（FORMAT_VideoInfo2）は dvdmedia.h にある（dshow.h からは入らない）。
+#include <dvdmedia.h>
 
 #include <chrono>
 #include <cstdarg>
@@ -59,6 +61,57 @@ std::wstring Truncate(std::wstring const& text, size_t maxLength) {
 
 constexpr UINT kMenuItemBase = 5000;
 constexpr size_t kMaxMenuEntries = 60;
+
+// 「MJPEG Decompressor」フィルタ（quartz.dll）。MJPG のままでは SampleGrabber（RGB32 要求）に
+// 繋がらないので、手動接続の最後の手段としてこのフィルタを挟む。
+// 値は uuids.h の CLSID_MjpegDec（strmiids.lib に依存しないよう自前で持つ）。
+constexpr GUID kMjpegDecoderClsid = {
+    0x301056D0, 0x6DFF, 0x11D2, { 0x9E, 0xEB, 0x00, 0x60, 0x08, 0x03, 0x9E, 0x37 } };
+
+// キャプチャ pin が実際に流している映像形式（デバイスが SetFormat を丸めた後の本当の形式）。
+struct ConnectedSourceFormat {
+    bool valid = false;
+    GUID subtype = GUID_NULL;
+    int width = 0;
+    int height = 0;
+    unsigned long long fpsMilli = 0;
+};
+
+bool ReadConnectedSourceFormat(AM_MEDIA_TYPE const& mediaType, ConnectedSourceFormat& info) {
+    BITMAPINFOHEADER const* header = nullptr;
+    REFERENCE_TIME averageTimePerFrame = 0;
+
+    if (IsEqualGUID(mediaType.formattype, FORMAT_VideoInfo2)) {
+        if (mediaType.pbFormat == nullptr || mediaType.cbFormat < sizeof(VIDEOINFOHEADER2)) {
+            return false;
+        }
+        auto const* videoInfo = reinterpret_cast<VIDEOINFOHEADER2 const*>(mediaType.pbFormat);
+        header = &videoInfo->bmiHeader;
+        averageTimePerFrame = videoInfo->AvgTimePerFrame;
+    } else if (IsEqualGUID(mediaType.formattype, FORMAT_VideoInfo)) {
+        if (mediaType.pbFormat == nullptr || mediaType.cbFormat < sizeof(VIDEOINFOHEADER)) {
+            return false;
+        }
+        auto const* videoInfo = reinterpret_cast<VIDEOINFOHEADER const*>(mediaType.pbFormat);
+        header = &videoInfo->bmiHeader;
+        averageTimePerFrame = videoInfo->AvgTimePerFrame;
+    } else {
+        return false;
+    }
+
+    if (header == nullptr || header->biWidth <= 0 || header->biHeight == 0) {
+        return false;
+    }
+
+    info.valid = true;
+    info.subtype = mediaType.subtype;
+    info.width = header->biWidth;
+    info.height = (header->biHeight < 0) ? -header->biHeight : header->biHeight;
+    info.fpsMilli = (averageTimePerFrame > 0)
+        ? (10000000ull * 1000ull / static_cast<unsigned long long>(averageTimePerFrame))
+        : 0;
+    return true;
+}
 
 } // namespace
 
@@ -567,6 +620,38 @@ HRESULT VideoDeviceSource::OpenDevice() {
         return FailOpen(hr, L"キャプチャした映像を SampleGrabber へ接続できませんでした。");
     }
 
+    // 6.5) 実際に流れている入力形式（デバイスは SetFormat を丸めることがあるので、
+    //      要求した形式ではなく「本当に流れている形式」をログに出す）
+    ConnectedSourceFormat connected;
+    {
+        AM_MEDIA_TYPE sourceType{};
+        if (SUCCEEDED(capturePin->ConnectionMediaType(&sourceType))) {
+            ReadConnectedSourceFormat(sourceType, connected);
+            ds::FreeMediaTypeBlock(sourceType);
+        }
+    }
+    if (connected.valid) {
+        DebugLog(
+            L"接続後の入力形式: %s %dx%d / %.3f fps",
+            ds::VideoSubtypeName(connected.subtype),
+            connected.width,
+            connected.height,
+            static_cast<double>(connected.fpsMilli) / 1000.0);
+        if (formatResult == S_OK &&
+            (!IsEqualGUID(connected.subtype, sourceSubtype) ||
+             connected.width != sourceWidth ||
+             connected.height != sourceHeight ||
+             (connected.fpsMilli != 0 && sourceFpsMilli != 0 &&
+              connected.fpsMilli + 1000ull < sourceFpsMilli))) {
+            DebugLog(
+                L"注意: 要求した形式（%s %dx%d / %.3f fps）と実際に流れている形式が異なります",
+                ds::VideoSubtypeName(sourceSubtype),
+                sourceWidth,
+                sourceHeight,
+                static_cast<double>(sourceFpsMilli) / 1000.0);
+        }
+    }
+
     // 7) 実際に届く形式（RGB32 の幅・高さ・行のバイト数・上下の向き）
     AM_MEDIA_TYPE connectedType{};
     hr = m_grabber->GetConnectedMediaType(&connectedType);
@@ -619,7 +704,9 @@ HRESULT VideoDeviceSource::OpenDevice() {
     }
 
     // 選んだネイティブ形式と、実際に受け取る RGB32 の形式をログに出す。
-    if (formatResult == S_OK) {
+    if (connected.valid) {
+        // 上で「接続後の入力形式」として出しているので、ここでは繰り返さない。
+    } else if (formatResult == S_OK) {
         DebugLog(
             L"入力形式: %s %dx%d / %llu.%03llu fps",
             ds::VideoSubtypeName(sourceSubtype),
@@ -705,6 +792,26 @@ HRESULT VideoDeviceSource::ConnectGrabber(IPin* capturePin) {
             }
         }
         m_graph->RemoveFilter(converter.get());
+    }
+
+    // 4) MJPEG デコーダを挟んで再挑戦（MJPG を選んだときに、色変換だけでは繋がらないデバイス向け）。
+    //    RenderStream（1）は自動で入れてくれるが、手動接続の経路でも MJPG を開けるようにしておく。
+    winrt::com_ptr<IBaseFilter> decoder;
+    if (SUCCEEDED(CoCreateInstance(
+            kMjpegDecoderClsid, nullptr, CLSCTX_INPROC_SERVER, IID_IBaseFilter, decoder.put_void())) &&
+        decoder) {
+        if (SUCCEEDED(m_graph->AddFilter(decoder.get(), L"MCV MJPEG Decompressor"))) {
+            winrt::com_ptr<IPin> decoderInput;
+            winrt::com_ptr<IPin> decoderOutput;
+            if (SUCCEEDED(ds::FindPinByDirection(decoder.get(), PINDIR_INPUT, 0, decoderInput)) &&
+                SUCCEEDED(ds::FindPinByDirection(decoder.get(), PINDIR_OUTPUT, 0, decoderOutput)) &&
+                SUCCEEDED(m_graph->Connect(capturePin, decoderInput.get())) &&
+                SUCCEEDED(m_graph->Connect(decoderOutput.get(), grabberInput.get()))) {
+                DebugLog(L"MJPEG デコーダ（MJPEG Decompressor）を挟んで接続しました");
+                return S_OK;
+            }
+        }
+        m_graph->RemoveFilter(decoder.get());
     }
 
     return directResult;
