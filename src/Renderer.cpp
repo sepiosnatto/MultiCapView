@@ -6,7 +6,7 @@ namespace mcv {
 namespace {
 
 // 4 頂点（TriangleStrip）を SV_VertexID から組み立て、定数バッファの NDC 矩形に写す。
-// テクスチャ用と単色用の 2 つのピクセルシェーダーを持つ。
+// テクスチャ用のピクセルシェーダーは、補間モードに応じて 5 種類を使い分ける。
 constexpr char kShaderSource[] = R"(
 cbuffer RectCB : register(b0)
 {
@@ -36,27 +36,6 @@ VSOut VSMain(uint vid : SV_VertexID)
 Texture2D    g_texture : register(t0);
 SamplerState g_sampler : register(s0);
 
-float4 PSTexture(VSOut i) : SV_Target
-{
-    // ウィンドウキャプチャのアルファは環境によって意味が変わるので、不透明として描く
-    float4 c = g_texture.Sample(g_sampler, i.uv);
-    return float4(c.rgb, 1.0);
-}
-
-cbuffer ColorCB : register(b1)
-{
-    float4 g_color;
-};
-
-float4 PSSolid(VSOut i) : SV_Target
-{
-    return g_color;
-}
-
-// ---------------------------------------------------------------------------
-// 高品質スケーリング（バイキュービック / ランツォシュ-3 / NIS 風）
-// ---------------------------------------------------------------------------
-
 // テクスチャ 1 テクセルの UV 幅。GetDimensions で正確に取る。
 float2 TexelSize()
 {
@@ -82,6 +61,28 @@ float3 SamplePoint(float2 uv, float2 texel)
 {
     return g_texture.SampleLevel(g_sampler, ClampUvToCrop(uv, texel), 0).rgb;
 }
+
+float4 PSTexture(VSOut i) : SV_Target
+{
+    // ウィンドウキャプチャのアルファは環境によって意味が変わるので、不透明として描く。
+    // ニアレスト / バイリニアはサンプラーのフィルタで切り替えるので、ここは共通。
+    float4 c = g_texture.Sample(g_sampler, ClampUvToCrop(i.uv, TexelSize()));
+    return float4(c.rgb, 1.0);
+}
+
+cbuffer ColorCB : register(b1)
+{
+    float4 g_color;
+};
+
+float4 PSSolid(VSOut i) : SV_Target
+{
+    return g_color;
+}
+
+// ---------------------------------------------------------------------------
+// 高品質スケーリング（バイキュービック / ランツォシュ-3 / NIS 風）
+// ---------------------------------------------------------------------------
 
 // Catmull-Rom（a = -0.5）の 1 次元重み
 float CubicWeight(float x)
