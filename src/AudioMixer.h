@@ -1,17 +1,30 @@
-// MultiCapView (MCV) - ソースごとのアプリ音声の取得とミックス出力
+// MultiCapView (MCV) - ソースごとの音声（アプリ音声 / 録音デバイス）の取得とミックス出力
 #pragma once
 
 #include "Common.h"
 
 namespace mcv {
 
-// ソース（ウィンドウ）ごとに「そのアプリの音だけ」を WASAPI プロセスループバックで取り出し、
-// 音声を ON にしたソースぶんを加算ミックスして既定の出力デバイスへ流す。
+// Windows の「録音デバイス」（USB キャプチャボードの音声入力など）1 台ぶんの情報。
+struct AudioInputDeviceEntry {
+    std::wstring id;           // IMMDevice::GetId のエンドポイント ID
+    std::wstring friendlyName; // 「デジタル オーディオ インターフェイス (USB ...)」など
+};
+
+// 接続中の録音デバイス（eCapture / DEVICE_STATE_ACTIVE）を列挙する。
+// 失敗・0 台のときは空の配列を返す（理由は OutputDebugStringW に出す）。
+std::vector<AudioInputDeviceEntry> EnumerateAudioInputDevices();
+
+// 音声を加算ミックスして既定の出力デバイスへ流す。
 //
-// - 使う API: ActivateAudioInterfaceAsync + VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK
-//   (Windows 10 21H2 / build 20348 以降、Windows 11)
-// - 音声まわりが使えなくてもアプリ本体（映像キャプチャ）は止めない。失敗は AddSource の
-//   errorText で返し、呼び出し側がメッセージを出す。
+// - ウィンドウ（アプリ）のソース: そのアプリの音だけを WASAPI プロセスループバックで取り出す
+//   （ActivateAudioInterfaceAsync + VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK。Windows 10 21H2 / 11）
+// - キャプチャデバイスのソース: 紐づけた録音デバイスを WASAPI 共有モードで開いて取り出す
+//   （排他にしないので、他のアプリと同時に使える）
+// - どちらの音声も 1 つのミキサー出力で加算ミックス + ソフトクリップして再生する
+//
+// 音声まわりが使えなくてもアプリ本体（映像キャプチャ）は止めない。失敗は AddSource /
+// AddInputSource の errorText で返し、呼び出し側がメッセージを出す。
 class AudioMixer {
 public:
     AudioMixer();
@@ -28,9 +41,14 @@ public:
     // 指定したプロセスの音声を取り込む。同じプロセス ID を複数回呼ぶと 1 本のキャプチャを共有する。
     // 戻り値は RemoveSource に渡す ID（0 は失敗）。
     uint64_t AddSource(DWORD processId, std::wstring& errorText);
+
+    // 録音デバイス（エンドポイント ID）の音声を取り込む。同じ ID を複数回呼ぶと 1 本を共有する。
+    // 戻り値は RemoveSource に渡す ID（0 は失敗）。
+    uint64_t AddInputSource(std::wstring const& endpointId, std::wstring& errorText);
+
     void RemoveSource(uint64_t id);
     void RemoveAllSources();
-    // キャプチャが生きているか（アプリが閉じるなどで取れなくなったときに false）。
+    // キャプチャが生きているか（アプリが閉じる・デバイスが抜けるなどで取れなくなったときに false）。
     bool IsSourceActive(uint64_t id) const;
 
     std::wstring LastError() const;

@@ -10,6 +10,13 @@
 // Media Foundation のビデオプロセッサに RGB32（メモリ上は BGRA32）へ変換させ、
 // 描画スレッドで D3D11 のテクスチャ（DXGI_FORMAT_B8G8R8A8_UNORM）へコピーするので、
 // ウィンドウのソースと同じくトリミング・補間モードがそのまま効く。
+//
+// 遅延を減らすための作り:
+//   - ソースリーダーを MF_LOW_LATENCY で開き、Media Foundation 内部の先読みを止める
+//   - 非圧縮のネイティブ形式（YUY2 / NV12 / RGB32 など）を、同じ解像度・FPS なら
+//     圧縮形式（MJPEG など）より優先して選ぶ（ソフトウェアデコードの遅れを避ける）
+//   - フレームの受け渡しは「書き込みバッファ ↔ 最新バッファ」のポインタ入れ替えだけにして、
+//     コピーはサンプル → 書き込みバッファの 1 回で済ませる
 #pragma once
 
 #include "ICaptureSource.h"
@@ -24,6 +31,7 @@
 #include <mfreadwrite.h>
 
 #include <atomic>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -55,7 +63,7 @@ public:
     void Stop() override;
 
     HWND TargetWindow() const noexcept override { return nullptr; } // ウィンドウではない
-    DWORD ProcessId() const noexcept override { return 0; }         // 音声はウィンドウのみ対応
+    DWORD ProcessId() const noexcept override { return 0; }         // 音声は録音デバイス経由（App 側で紐づけ）
     std::wstring const& Title() const noexcept override { return m_title; }
     bool IsClosed() const noexcept override { return m_closed.load(); }
 
@@ -64,6 +72,16 @@ public:
     ID3D11ShaderResourceView* AcquireLatest(ID3D11DeviceContext* context, ID3D11Device* device) override;
 
 private:
+    // 1 枚ぶんのフレーム（密に詰めた BGRA = 幅 * 4 バイト × 高さ）。
+    // 読み取りスレッドと描画スレッドは shared_ptr を入れ替えるだけで受け渡すので、
+    // ピクセルのコピーは「サンプル → 書き込みバッファ」の 1 回だけになる。
+    struct FrameBuffer {
+        std::vector<uint8_t> pixels;
+        int width = 0;
+        int height = 0;
+        uint64_t serial = 0; // 新しいフレームほど大きい（0 は「まだ何も入っていない」）
+    };
+
     // デバイスを開き、ネイティブのメディアタイプを選んで RGB32 出力に設定する。
     // Media Foundation の初期化（MFStartup）もここで行う。
     HRESULT OpenDevice();
@@ -73,7 +91,8 @@ private:
     void ReadLoopThread();
     void ReadLoop();
 
-    // サンプル 1 個を、ストライドを詰めた BGRA のバッファへコピーする。
+    // サンプル 1 個を、ストライドを詰めた BGRA の書き込みバッファへコピーし、
+    // 完了したら最新バッファと入れ替える（ポインタの入れ替えだけ）。
     bool CopyFrameFromSample(IMFSample* sample, int width, int height);
 
     // CURRENTMEDIATYPECHANGED のときに、実際の出力サイズを取り直す。
@@ -92,12 +111,19 @@ private:
     bool m_mfStarted = false; // MFStartup したか（Start / Stop は UI スレッドだけが触る）
 
     mutable std::mutex m_mutex;
-    std::vector<uint8_t> m_frame;   // 密に詰めた BGRA（幅 * 4 バイト × 高さ）
-    std::vector<uint8_t> m_scratch; // 読み取りスレッド専用の作業バッファ（毎フレームの確保を避ける）
+    // ダブルバッファ（ポインタスワップ方式）。
+    //   m_writeBuffer  … 読み取りスレッド専用。ここに 1 回だけ書き込む
+    //   m_readyBuffer  … m_mutex で守る。最新フレーム（書き込み完了後にスワップで入る）
+    //   m_renderBuffer … 描画スレッド専用。ロックの外でアップロードするフレーム
+    //   m_spareBuffer  … 使い終わったバッファを戻しておく場所（毎フレームの確保を避ける）
+    std::shared_ptr<FrameBuffer> m_writeBuffer;
+    std::shared_ptr<FrameBuffer> m_readyBuffer;
+    std::shared_ptr<FrameBuffer> m_renderBuffer;
+    std::shared_ptr<FrameBuffer> m_spareBuffer;
     int m_frameWidth = 0;
     int m_frameHeight = 0;
-    uint64_t m_frameSerial = 0;   // 新しいフレームが来るたびに 1 増える
-    uint64_t m_uploadedSerial = 0; // テクスチャへ書き込んだフレームの番号
+    uint64_t m_frameSerial = 0;    // 新しいフレームが来るたびに 1 増える（m_mutex で守る）
+    uint64_t m_uploadedSerial = 0; // テクスチャへ書き込んだフレームの番号（描画スレッド専用）
     float m_aspect = 16.0f / 9.0f;
 
     winrt::com_ptr<ID3D11Texture2D> m_texture;

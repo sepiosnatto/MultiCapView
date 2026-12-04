@@ -103,6 +103,47 @@ std::wstring Truncate(std::wstring const& text, size_t maxLength) {
 constexpr UINT kMenuItemBase = 5000;
 constexpr size_t kMaxMenuEntries = 60;
 
+// ネイティブのサブタイプを「遅延の少なさ」で並べたランク。小さいほど低遅延。
+//   0 … そのまま（または 1 回の色変換だけで）読める非圧縮
+//   1 … 非圧縮だが色変換が必要（NV12 / YUY2 / UYVY）
+//   2 … 圧縮（MJPEG / H.264 など。ソフトウェアデコードのぶん遅れる）
+int SubtypeLatencyRank(REFGUID subtype) {
+    if (IsEqualGUID(subtype, MFVideoFormat_RGB32) || IsEqualGUID(subtype, MFVideoFormat_ARGB32)) {
+        return 0;
+    }
+    if (IsEqualGUID(subtype, MFVideoFormat_NV12) || IsEqualGUID(subtype, MFVideoFormat_YUY2) ||
+        IsEqualGUID(subtype, MFVideoFormat_UYVY)) {
+        return 1;
+    }
+    return 2;
+}
+
+// ログ用の短い名前（知らない形式は「その他」）。
+wchar_t const* SubtypeName(REFGUID subtype) {
+    if (IsEqualGUID(subtype, MFVideoFormat_RGB32)) {
+        return L"RGB32";
+    }
+    if (IsEqualGUID(subtype, MFVideoFormat_ARGB32)) {
+        return L"ARGB32";
+    }
+    if (IsEqualGUID(subtype, MFVideoFormat_NV12)) {
+        return L"NV12";
+    }
+    if (IsEqualGUID(subtype, MFVideoFormat_YUY2)) {
+        return L"YUY2";
+    }
+    if (IsEqualGUID(subtype, MFVideoFormat_UYVY)) {
+        return L"UYVY";
+    }
+    if (IsEqualGUID(subtype, MFVideoFormat_MJPG)) {
+        return L"MJPG";
+    }
+    if (IsEqualGUID(subtype, MFVideoFormat_H264)) {
+        return L"H264";
+    }
+    return L"その他";
+}
+
 } // namespace
 
 std::vector<VideoDeviceEntry> EnumerateVideoCaptureDevices() {
@@ -231,7 +272,10 @@ void VideoDeviceSource::Start(std::wstring const& symbolicLink, std::wstring tit
     m_acquireCalls = 0;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_frame.clear();
+        m_writeBuffer.reset();
+        m_readyBuffer.reset();
+        m_renderBuffer.reset();
+        m_spareBuffer.reset();
         m_frameWidth = 0;
         m_frameHeight = 0;
         m_frameSerial = 0;
@@ -322,7 +366,10 @@ void VideoDeviceSource::Stop() {
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_frame.clear();
+        m_writeBuffer.reset();
+        m_readyBuffer.reset();
+        m_renderBuffer.reset();
+        m_spareBuffer.reset();
         m_frameWidth = 0;
         m_frameHeight = 0;
         m_frameSerial = 0;
@@ -374,25 +421,77 @@ HRESULT VideoDeviceSource::OpenDevice() {
     // MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING = TRUE で、
     // YUY2 / NV12 / MJPEG なども RGB32 へ自動変換してもらう。
     winrt::com_ptr<IMFAttributes> readerAttributes;
-    hr = MFCreateAttributes(readerAttributes.put(), 2);
+    hr = MFCreateAttributes(readerAttributes.put(), 4);
     if (FAILED(hr)) {
         return hr;
     }
     readerAttributes->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
     // 使えるならハードウェア変換（MJPEG デコード等）も使う。設定できなくても続行する。
     readerAttributes->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+    // 低遅延モード: Media Foundation 内部の先読み（フレームを溜めて均す動き）を止める。
+    // MF_LOW_LATENCY は mfapi.h の DEFINE_GUID で宣言される変数（マクロではない）ので、
+    // #ifdef では判定できない。Windows 8 以降の SDK に必ずあり、対応していない
+    // デバイスでは単に無視される（失敗しても続行する）。
+    const HRESULT lowLatencyResult = readerAttributes->SetUINT32(MF_LOW_LATENCY, TRUE);
+    bool lowLatencyEnabled = SUCCEEDED(lowLatencyResult);
+    if (FAILED(lowLatencyResult)) {
+        DebugLog(
+            L"MF_LOW_LATENCY を設定できませんでした (0x%08X)。通常モードで開きます。",
+            static_cast<unsigned int>(lowLatencyResult));
+    }
+
+    // メディアソース側にも低遅延を伝える（IMFMediaSourceEx を持つソースのみ）。
+    if (auto sourceEx = mediaSource.try_as<IMFMediaSourceEx>()) {
+        winrt::com_ptr<IMFAttributes> sourceAttributes;
+        if (SUCCEEDED(sourceEx->GetSourceAttributes(sourceAttributes.put())) && sourceAttributes) {
+            sourceAttributes->SetUINT32(MF_LOW_LATENCY, TRUE);
+        }
+    }
 
     winrt::com_ptr<IMFSourceReader> reader;
     hr = MFCreateSourceReaderFromMediaSource(mediaSource.get(), readerAttributes.get(), reader.put());
+    if (FAILED(hr) && lowLatencyEnabled) {
+        // 低遅延指定を受け付けないデバイス向け: 指定なしでもう一度試す。
+        DebugLog(
+            L"低遅延モードでソースリーダーを作れませんでした (0x%08X)。通常モードで試します。",
+            static_cast<unsigned int>(hr));
+        winrt::com_ptr<IMFAttributes> plainAttributes;
+        if (SUCCEEDED(MFCreateAttributes(plainAttributes.put(), 2))) {
+            plainAttributes->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+            plainAttributes->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+            hr = MFCreateSourceReaderFromMediaSource(
+                mediaSource.get(), plainAttributes.get(), reader.put());
+            if (SUCCEEDED(hr)) {
+                lowLatencyEnabled = false;
+            }
+        }
+    }
     if (FAILED(hr)) {
         return hr;
     }
 
-    // ネイティブのメディアタイプを走査し、1920x1080 以下で「解像度が最大 → FPS が最大」を選ぶ。
+    // 念のため、作ったあとのリーダーの属性にも入れておく（失敗しても続行）。
+    if (lowLatencyEnabled) {
+        winrt::com_ptr<IMFAttributes> readerStore;
+        if (SUCCEEDED(reader->GetAttributes(readerStore.put())) && readerStore) {
+            readerStore->SetUINT32(MF_LOW_LATENCY, TRUE);
+        }
+    }
+
+    // ネイティブのメディアタイプを走査し、1920x1080 以下で
+    // 「解像度が最大 → 実効 FPS が最大 → 遅延の少ない形式」を選ぶ。
+    // 実効 FPS は圧縮形式（MJPEG など）を 0.7 倍で評価するので、同じ解像度・FPS なら
+    // 非圧縮（RGB32 / YUY2 / NV12 など）が優先され、非圧縮にすると FPS が大きく落ちる
+    // デバイスでは圧縮形式（60fps の MJPEG など）が選ばれる。
     winrt::com_ptr<IMFMediaType> bestType;
     winrt::com_ptr<IMFMediaType> smallestType;
     uint64_t bestArea = 0;
-    uint64_t bestFps = 0;
+    uint64_t bestScoreFps = 0;
+    int bestRank = 99;
+    UINT32 bestWidth = 0;
+    UINT32 bestHeight = 0;
+    uint64_t bestFpsMilli = 0;
+    GUID bestSubtype{};
     uint64_t smallestArea = UINT64_MAX;
     uint64_t smallestFps = 0;
 
@@ -431,14 +530,30 @@ HRESULT VideoDeviceSource::OpenDevice() {
             fpsDenominator = 1;
         }
 
+        GUID subtype{};
+        if (FAILED(type->GetGUID(MF_MT_SUBTYPE, &subtype))) {
+            subtype = GUID_NULL;
+        }
+        const int rank = SubtypeLatencyRank(subtype);
+
         const uint64_t area = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
         const uint64_t fpsMilli =
             static_cast<uint64_t>(fpsNumerator) * 1000u / static_cast<uint64_t>(fpsDenominator);
+        const uint64_t scoreFps = fpsMilli * static_cast<uint64_t>(rank >= 2 ? 700u : 1000u);
 
         if (width <= 1920 && height <= 1080) {
-            if (area > bestArea || (area == bestArea && fpsMilli > bestFps)) {
+            const bool better =
+                area > bestArea ||
+                (area == bestArea && scoreFps > bestScoreFps) ||
+                (area == bestArea && scoreFps == bestScoreFps && rank < bestRank);
+            if (better) {
                 bestArea = area;
-                bestFps = fpsMilli;
+                bestScoreFps = scoreFps;
+                bestRank = rank;
+                bestWidth = width;
+                bestHeight = height;
+                bestFpsMilli = fpsMilli;
+                bestSubtype = subtype;
                 bestType = type;
             }
         }
@@ -454,6 +569,14 @@ HRESULT VideoDeviceSource::OpenDevice() {
     }
 
     if (bestType) {
+        DebugLog(
+            L"入力形式を選択: %s %ux%u / %llu.%03llu fps（%s）",
+            SubtypeName(bestSubtype),
+            bestWidth,
+            bestHeight,
+            static_cast<unsigned long long>(bestFpsMilli / 1000),
+            static_cast<unsigned long long>(bestFpsMilli % 1000),
+            bestRank <= 1 ? L"非圧縮" : L"圧縮");
         // デバイスにこのフォーマットを要求する（通らないデバイスは既定のまま続ける）。
         const HRESULT setResult = reader->SetCurrentMediaType(
             static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
@@ -549,7 +672,10 @@ HRESULT VideoDeviceSource::OpenDevice() {
         m_frameWidth = static_cast<int>(width);
         m_frameHeight = static_cast<int>(height);
         m_aspect = static_cast<float>(width) / static_cast<float>(height);
-        m_frame.clear();
+        m_writeBuffer.reset();
+        m_readyBuffer.reset();
+        m_renderBuffer.reset();
+        m_spareBuffer.reset();
         m_frameSerial = 0;
         m_uploadedSerial = 0;
     }
@@ -560,7 +686,14 @@ HRESULT VideoDeviceSource::OpenDevice() {
         m_mediaSource = mediaSource;
     }
 
-    DebugLog(L"開始: \"%s\" %ux%u (RGB32)", m_title.c_str(), width, height);
+    // 選んだネイティブ形式（非圧縮か圧縮か）と実際の出力サイズをログに出す。
+    DebugLog(
+        L"開始: \"%s\" %ux%u / 入力 %s → 出力 RGB32%s",
+        m_title.c_str(),
+        width,
+        height,
+        bestType ? SubtypeName(bestSubtype) : L"不明",
+        lowLatencyEnabled ? L"（低遅延モード）" : L"（通常モード）");
     return S_OK;
 }
 
@@ -683,6 +816,10 @@ void VideoDeviceSource::UpdateFrameSizeFromReader() {
         m_frameWidth = static_cast<int>(width);
         m_frameHeight = static_cast<int>(height);
         m_aspect = static_cast<float>(width) / static_cast<float>(height);
+        // 古いサイズのフレームは捨てる（新しいサイズのフレームから表示する）。
+        m_readyBuffer.reset();
+        m_renderBuffer.reset();
+        m_spareBuffer.reset();
         m_frameSerial = 0;
         m_uploadedSerial = 0;
     }
@@ -709,11 +846,23 @@ bool VideoDeviceSource::CopyFrameFromSample(IMFSample* sample, int width, int he
         return false;
     }
 
-    // 読み取りスレッド専用の作業バッファを使い回す（毎フレームの確保を避ける）。
-    if (m_scratch.size() != needed) {
-        m_scratch.assign(needed, 0);
+    // 読み取りスレッド専用の書き込みバッファを使い回す（毎フレームの確保を避ける）。
+    if (!m_writeBuffer) {
+        // 空きバッファがあればそれを使う（描画スレッドが使い終わって戻したもの）。
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_spareBuffer) {
+                std::swap(m_writeBuffer, m_spareBuffer);
+            }
+        }
+        if (!m_writeBuffer) {
+            m_writeBuffer = std::make_shared<FrameBuffer>();
+        }
     }
-    uint8_t* dest = m_scratch.data();
+    if (m_writeBuffer->pixels.size() != needed) {
+        m_writeBuffer->pixels.assign(needed, 0);
+    }
+    uint8_t* dest = m_writeBuffer->pixels.data();
     bool copied = false;
     // 1) IMF2DBuffer があれば pitch（行のバイト数）を見て 1 行ずつ詰める。
     //    pitch が負のデバイスは下から上に並んでいるので、そのまま正しい向きへ詰め直せる。
@@ -769,11 +918,15 @@ bool VideoDeviceSource::CopyFrameFromSample(IMFSample* sample, int width, int he
     }
 
     {
+        // 書き込みが終わったバッファを、mutex の中で最新バッファとポインタごと入れ替える。
+        // ピクセルのコピーは「サンプル → 書き込みバッファ」の 1 回だけで、ここでは何もしない。
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_frame.swap(m_scratch);
-        ++m_frameSerial;
+        m_writeBuffer->width = width;
+        m_writeBuffer->height = height;
+        m_writeBuffer->serial = ++m_frameSerial;
+        std::swap(m_writeBuffer, m_readyBuffer);
     }
-    // 交換で戻ってきた前のバッファが、次のフレームの作業バッファになる。
+    // 入れ替えで戻ってきた前のバッファが、次のフレームの書き込みバッファになる。
     return true;
 }
 
@@ -791,23 +944,48 @@ ID3D11ShaderResourceView* VideoDeviceSource::AcquireLatest(
 
     ID3D11ShaderResourceView* result = nullptr;
     try {
-        std::lock_guard<std::mutex> lock(m_mutex);
+        int width = 0;
+        int height = 0;
+        // 転送するフレームをローカルに持っておく。読み取りスレッドがサイズ変更で
+        // m_renderBuffer を捨てても、shared_ptr の参照カウントでバッファは消えない。
+        std::shared_ptr<FrameBuffer> frame;
+        bool hasNewFrame = false;
+        {
+            // mutex を持つのは「フレームのポインタを入れ替える」あいだだけにし、
+            // 重い転送（UpdateSubresource）はロックの外で行う。
+            std::lock_guard<std::mutex> lock(m_mutex);
+            width = m_frameWidth;
+            height = m_frameHeight;
 
-        const int width = m_frameWidth;
-        const int height = m_frameHeight;
-        const size_t rowBytes = static_cast<size_t>(width) * 4u;
-        const size_t needed = rowBytes * static_cast<size_t>(height);
+            if (width > 0 && height > 0 &&
+                m_readyBuffer &&
+                m_readyBuffer->serial != m_uploadedSerial &&
+                m_readyBuffer->width == width &&
+                m_readyBuffer->height == height) {
+                // 最新フレームを描画側へ。コピーはせず、ポインタを入れ替えるだけ。
+                std::swap(m_renderBuffer, m_readyBuffer);
+            }
 
-        if (width > 0 && height > 0 && m_frame.size() == needed) {
-            const bool needNewTexture =
-                !m_texture ||
-                m_texWidth != width ||
-                m_texHeight != height;
-
-            if (needNewTexture) {
+            if (m_texture && (m_texWidth != width || m_texHeight != height)) {
                 m_srv = nullptr;
                 m_texture = nullptr;
+                m_texWidth = 0;
+                m_texHeight = 0;
+                m_uploadedSerial = 0;
+            }
 
+            frame = m_renderBuffer;
+            hasNewFrame =
+                width > 0 && height > 0 &&
+                frame &&
+                frame->serial != m_uploadedSerial &&
+                frame->width == width &&
+                frame->height == height &&
+                !frame->pixels.empty();
+        }
+
+        if (hasNewFrame) {
+            if (!m_texture) {
                 D3D11_TEXTURE2D_DESC desc{};
                 desc.Width = static_cast<UINT>(width);
                 desc.Height = static_cast<UINT>(height);
@@ -837,21 +1015,31 @@ ID3D11ShaderResourceView* VideoDeviceSource::AcquireLatest(
                     } else {
                         m_texWidth = width;
                         m_texHeight = height;
-                        m_uploadedSerial = 0;
                     }
                 }
             }
 
             // 新しいフレームが来たときだけ転送する（同じフレームなら前回のテクスチャを使い回す）。
-            if (m_texture && m_frameSerial != m_uploadedSerial) {
+            if (m_texture) {
                 context->UpdateSubresource(
                     m_texture.get(),
                     0,
                     nullptr,
-                    m_frame.data(),
-                    static_cast<UINT>(rowBytes),
+                    frame->pixels.data(),
+                    static_cast<UINT>(width) * 4u,
                     0);
-                m_uploadedSerial = m_frameSerial;
+                m_uploadedSerial = frame->serial;
+            }
+
+            // 転送し終わったバッファは空きに戻す（次フレームの書き込みで使い回す）。
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (m_renderBuffer == frame) {
+                    m_renderBuffer = nullptr;
+                }
+                if (!m_spareBuffer) {
+                    m_spareBuffer = std::move(frame);
+                }
             }
         }
 

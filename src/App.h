@@ -44,9 +44,13 @@ private:
         float cropRight = 1.0f;
         float cropBottom = 1.0f;
 
-        // 音声（WASAPI プロセスループバック）。audioId は AudioMixer が返す ID。
+        // 音声（WASAPI プロセスループバック / 録音デバイス）。audioId は AudioMixer が返す ID。
         bool audioEnabled = false;
         uint64_t audioId = 0;
+        // キャプチャデバイスのソースに紐づけた録音デバイス（空なら未選択）。
+        // audioDeviceId は IMMDevice のエンドポイント ID、audioDeviceName はメニュー表示用。
+        std::wstring audioDeviceId;
+        std::wstring audioDeviceName;
 
         float CropWidth() const noexcept { return cropRight - cropLeft; }
         float CropHeight() const noexcept { return cropBottom - cropTop; }
@@ -90,6 +94,8 @@ private:
 
     // 音声
     void ToggleSourceAudio(int index);
+    void StartSourceAudio(int index);
+    void SetSourceAudioDevice(int index, std::wstring deviceId, std::wstring deviceName);
     void StopSourceAudio(SourceItem& item);
     int CountAudioSources() const;
 

@@ -22,6 +22,11 @@ constexpr UINT kCommandResetCrop = 1102;
 constexpr UINT kCommandBringToFront = 1103;
 constexpr UINT kCommandSendToBack = 1104;
 constexpr UINT kCommandRemoveSource = 1105;
+// ソースの右クリックメニュー: 音声入力デバイス（録音デバイス）の選択。
+// kCommandAudioDeviceNone が「なし（ミュート）」、それ以降が 1 台ずつの録音デバイス。
+constexpr UINT kCommandAudioDeviceNone = 1400;
+constexpr UINT kCommandAudioDeviceBase = 1401;
+constexpr size_t kMaxAudioInputMenuEntries = 40;
 // スケーリングの補間モード（5 種類・連番で CheckMenuRadioItem に使う）
 constexpr UINT kCommandScaleNearest = 1201;
 constexpr UINT kCommandScaleBilinear = 1202;
@@ -130,6 +135,20 @@ std::wstring TruncateMenuText(std::wstring const& text, size_t maxLength) {
         return text;
     }
     return text.substr(0, maxLength - 1) + L"…";
+}
+
+// 音声を開始できなかったときの案内（ウィンドウの音声 / 録音デバイスの音声で文面を変える）。
+void ShowAudioStartError(HWND owner, std::wstring const& error, bool inputDevice) {
+    std::wstring message = L"このソースの音声を出力できませんでした。\n\n";
+    message += error.empty() ? L"原因が分かりませんでした。" : error;
+    if (inputDevice) {
+        message += L"\n\n・OBS など他のアプリがその録音デバイスを使っていないか確認してください。\n";
+        message += L"・USB を抜き差ししたときは、もう一度「🔊 音声入力デバイスを選ぶ」から選び直してください。";
+    } else {
+        message += L"\n\n・音声の取り出しは Windows 10 21H2（ビルド 20348）以降 / Windows 11 で使えます。\n";
+        message += L"・既定の出力デバイスが有効になっているかも確認してみてください。";
+    }
+    MessageBoxW(owner, message.c_str(), L"MultiCapView (MCV)", MB_OK | MB_ICONWARNING);
 }
 
 void ShowDeviceCaptureError(HWND owner, VideoDeviceEntry const& entry, winrt::hresult_error const& error) {
@@ -1209,6 +1228,9 @@ void App::ShowSourceContextMenu(int index, POINT const& point) {
 
     const UINT audioFlags = MF_STRING | (item.audioEnabled ? static_cast<UINT>(MF_CHECKED) : 0u);
     const bool windowSource = item.capture && item.capture->ProcessId() != 0;
+    // キャプチャデバイスのソースでは、録音デバイス（キャプチャボードの音声入力など）を
+    // 紐づけて音声を出す。メニューを出している間、この一覧を生かしておく。
+    std::vector<AudioInputDeviceEntry> inputDevices;
     if (windowSource) {
         AppendMenuW(
             menu,
@@ -1216,12 +1238,46 @@ void App::ShowSourceContextMenu(int index, POINT const& point) {
             kCommandToggleAudio,
             item.audioEnabled ? L"🔇 音声を止める（出力中）" : L"🔊 音声を出力する（ミュート中）");
     } else {
-        // キャプチャデバイスにはプロセスが無いので、プロセスループバック音声は使えない。
-        AppendMenuW(
-            menu,
-            MF_STRING | MF_GRAYED,
-            kCommandToggleAudio,
-            L"🔊 音声（ウィンドウのみ対応）");
+        inputDevices = EnumerateAudioInputDevices();
+        if (!inputDevices.empty()) {
+            AppendMenuW(
+                menu,
+                audioFlags,
+                kCommandToggleAudio,
+                item.audioEnabled ? L"🔇 音声を止める（出力中）" : L"🔊 音声を出力する（ミュート中）");
+
+            HMENU inputMenu = CreatePopupMenu();
+            if (inputMenu) {
+                AppendMenuW(
+                    inputMenu,
+                    MF_STRING | (item.audioDeviceId.empty() ? static_cast<UINT>(MF_CHECKED) : 0u),
+                    kCommandAudioDeviceNone,
+                    L"なし（ミュート）");
+                AppendMenuW(inputMenu, MF_SEPARATOR, 0, nullptr);
+
+                const size_t count = (std::min)(inputDevices.size(), kMaxAudioInputMenuEntries);
+                for (size_t i = 0; i < count; ++i) {
+                    std::wstring label = EscapeMenuText(TruncateMenuText(inputDevices[i].friendlyName, 60));
+                    AppendMenuW(
+                        inputMenu,
+                        MF_STRING | (inputDevices[i].id == item.audioDeviceId ? static_cast<UINT>(MF_CHECKED) : 0u),
+                        kCommandAudioDeviceBase + static_cast<UINT>(i),
+                        label.c_str());
+                }
+                AppendMenuW(
+                    menu,
+                    MF_POPUP,
+                    reinterpret_cast<UINT_PTR>(inputMenu),
+                    L"🔊 音声入力デバイスを選ぶ");
+            }
+        } else {
+            // 録音デバイスが 1 台も無いときは、音声を出す手段がないことを伝える。
+            AppendMenuW(
+                menu,
+                MF_STRING | MF_GRAYED,
+                kCommandToggleAudio,
+                L"🔊 音声（録音デバイスが見つかりません）");
+        }
     }
 
     AppendMenuW(
@@ -1274,6 +1330,18 @@ void App::ShowSourceContextMenu(int index, POINT const& point) {
 
     DestroyMenu(menu);
 
+    if (command == kCommandAudioDeviceNone) {
+        SetSourceAudioDevice(index, std::wstring(), std::wstring());
+        return;
+    }
+    if (command >= kCommandAudioDeviceBase &&
+        command < kCommandAudioDeviceBase + static_cast<UINT>(kMaxAudioInputMenuEntries)) {
+        const size_t deviceIndex = static_cast<size_t>(command - kCommandAudioDeviceBase);
+        if (deviceIndex < inputDevices.size()) {
+            SetSourceAudioDevice(index, inputDevices[deviceIndex].id, inputDevices[deviceIndex].friendlyName);
+        }
+        return;
+    }
     if (command != 0) {
         HandleSourceCommand(index, command);
     }
@@ -1316,34 +1384,79 @@ void App::ToggleSourceAudio(int index) {
         return;
     }
 
+    StartSourceAudio(index);
+}
+
+// 音声を ON にする（ウィンドウならプロセスループバック、キャプチャデバイスなら録音デバイス）。
+void App::StartSourceAudio(int index) {
+    if (index < 0 || static_cast<size_t>(index) >= m_sources.size()) {
+        return;
+    }
+    SourceItem& item = m_sources[static_cast<size_t>(index)];
     if (!item.capture) {
         return;
     }
 
+    // 1) ウィンドウ（アプリ）のソース: そのアプリの音だけをプロセスループバックで取る。
     const DWORD processId = item.capture->ProcessId();
-    if (processId == 0) {
+    if (processId != 0) {
+        std::wstring error;
+        const uint64_t id = m_audio.AddSource(processId, error);
+        if (id == 0) {
+            ShowAudioStartError(m_hwnd, error, false);
+            return;
+        }
+        item.audioEnabled = true;
+        item.audioId = id;
+        UpdateTitle();
+        return;
+    }
+
+    // 2) キャプチャデバイスのソース: 紐づけた録音デバイスを共有モードで取る。
+    if (item.audioDeviceId.empty()) {
         MessageBoxW(
             m_hwnd,
-            L"このソースは映像キャプチャデバイスなので、音声は取り出せません。\n"
-            L"音声を出せるのはウィンドウ（アプリ）のソースだけです。",
+            L"このソースには音声入力デバイスがまだ紐づいていません。\n\n"
+            L"ソースを右クリック → 「🔊 音声入力デバイスを選ぶ」から、\n"
+            L"キャプチャボードの音声（「デジタル オーディオ インターフェイス」など）を選んでください。\n"
+            L"選んだあとは、この「音声を出力する」や M キーで ON / OFF できます。",
             L"MultiCapView (MCV)",
             MB_OK | MB_ICONINFORMATION);
         return;
     }
 
     std::wstring error;
-    const uint64_t id = m_audio.AddSource(processId, error);
+    const uint64_t id = m_audio.AddInputSource(item.audioDeviceId, error);
     if (id == 0) {
-        std::wstring message = L"このソースの音声を出力できませんでした。\n\n";
-        message += error.empty() ? L"原因が分かりませんでした。" : error;
-        message += L"\n\n・音声の取り出しは Windows 10 21H2（ビルド 20348）以降 / Windows 11 で使えます。\n";
-        message += L"・既定の出力デバイスが有効になっているかも確認してみてください。";
-        MessageBoxW(m_hwnd, message.c_str(), L"MultiCapView (MCV)", MB_OK | MB_ICONWARNING);
+        ShowAudioStartError(m_hwnd, error, true);
         return;
     }
-
     item.audioEnabled = true;
     item.audioId = id;
+    UpdateTitle();
+}
+
+// キャプチャデバイスのソースに録音デバイスを紐づける（空の ID は「なし（ミュート）」）。
+void App::SetSourceAudioDevice(int index, std::wstring deviceId, std::wstring deviceName) {
+    if (index < 0 || static_cast<size_t>(index) >= m_sources.size()) {
+        return;
+    }
+    SourceItem& item = m_sources[static_cast<size_t>(index)];
+    const bool wasEnabled = item.audioEnabled;
+
+    // 選び直すときはいったん止める（別のデバイスの音が混ざらないように）。
+    if (wasEnabled) {
+        StopSourceAudio(item);
+    }
+
+    item.audioDeviceId = std::move(deviceId);
+    item.audioDeviceName = std::move(deviceName);
+
+    // 音声を出していたソースは、新しいデバイスでそのまま出し直す（「なし」なら止めたまま）。
+    if (wasEnabled && !item.audioDeviceId.empty()) {
+        StartSourceAudio(index);
+        return;
+    }
     UpdateTitle();
 }
 
