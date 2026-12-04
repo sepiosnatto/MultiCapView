@@ -23,7 +23,11 @@ public:
 
     bool IsValid() const noexcept { return m_swapChain != nullptr; }
     bool BeginFrame(float r, float g, float b, float a);
-    void DrawTexture(ID3D11ShaderResourceView* srv, RectF const& dest);
+    // uv はテクスチャに対する正規化矩形（0.0 - 1.0）。トリミング（クロップ）に使う。
+    void DrawTexture(
+        ID3D11ShaderResourceView* srv,
+        RectF const& dest,
+        RectF const& uv = RectF{ 0.0f, 0.0f, 1.0f, 1.0f });
     void DrawSolid(RectF const& dest, float const color[4]);
     // Present の HRESULT を返す（DXGI_STATUS_OCCLUDED は呼び出し側で待つ）。
     HRESULT EndFrame();
@@ -39,7 +43,7 @@ private:
     bool CreateRenderTarget();
     void ReleaseRenderTarget();
 
-    void UpdateRectConstant(RectF const& dest);
+    void UpdateRectConstant(RectF const& dest, RectF const& uv);
     void UpdateColorConstant(float const color[4]);
 
     winrt::com_ptr<ID3D11Device> m_device;

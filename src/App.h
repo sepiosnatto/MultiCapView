@@ -4,6 +4,7 @@
 #include "Common.h"
 #include "Renderer.h"
 #include "CaptureSource.h"
+#include "AudioMixer.h"
 
 namespace mcv {
 
@@ -19,13 +20,38 @@ public:
     int Run();
 
 private:
+    enum class DragMode {
+        None,
+        Move,
+        Resize,
+        Crop,
+    };
+
     struct SourceItem {
         std::unique_ptr<CaptureSource> capture;
+
         // キャンバスに対する正規化座標（0.0 - 1.0）。ウィンドウをリサイズしても配置が保たれる。
         float x = 0.05f;
         float y = 0.05f;
         float w = 0.40f;
         float h = 0.40f;
+
+        // テクスチャに対する正規化トリミング矩形（0.0 - 1.0、初期値は全体）。
+        float cropLeft = 0.0f;
+        float cropTop = 0.0f;
+        float cropRight = 1.0f;
+        float cropBottom = 1.0f;
+
+        // 音声（WASAPI プロセスループバック）。audioId は AudioMixer が返す ID。
+        bool audioEnabled = false;
+        uint64_t audioId = 0;
+
+        float CropWidth() const noexcept { return cropRight - cropLeft; }
+        float CropHeight() const noexcept { return cropBottom - cropTop; }
+        bool HasCrop() const noexcept {
+            return cropLeft > 0.001f || cropTop > 0.001f ||
+                   cropRight < 0.999f || cropBottom < 0.999f;
+        }
     };
 
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
@@ -54,13 +80,28 @@ private:
     void ClearSources();
     void RemoveSource(size_t index);
     void ShowCanvasContextMenu(POINT const& point);
+    void ShowSourceContextMenu(int index, POINT const& point);
+    void HandleSourceCommand(int index, UINT commandId);
     void PlaceNewSource(SourceItem& item);
     void ResetDrag();
 
+    // 音声
+    void ToggleSourceAudio(int index);
+    void StopSourceAudio(SourceItem& item);
+    int CountAudioSources() const;
+
+    // トリミング
+    void ResetSourceCrop(int index);
+    void BringSourceToFront(int index);
+    void SendSourceToBack(int index);
+    float EffectiveAspect(SourceItem const& item) const;
+
     int HitTest(POINT const& point) const;
     int HitTestCorner(int index, POINT const& point) const;
+    int HitTestCropEdge(int index, POINT const& point) const;
     bool GetSourceBoxPixels(int index, RectF& box) const;
     void ApplyDrag(POINT const& point);
+    void ApplyCropDrag(POINT const& point);
     void UpdateCursor(POINT const& point);
 
     void UpdateTitle();
@@ -70,15 +111,24 @@ private:
     HWND m_hwnd = nullptr;
     Renderer m_renderer;
     winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice m_rtDevice{ nullptr };
+    AudioMixer m_audio;
     std::vector<SourceItem> m_sources;
 
+    DragMode m_dragMode = DragMode::None;
     int m_dragIndex = -1;
-    int m_dragCorner = -1; // -1: 移動, 0: 左上, 1: 右上, 2: 左下, 3: 右下
+    int m_dragCorner = -1; // Resize のとき: 0: 左上, 1: 右上, 2: 左下, 3: 右下
+    int m_cropMask = 0;    // Crop のとき: CropEdge の組み合わせ
     POINT m_dragStart{};
     float m_dragOriginX = 0.0f;
     float m_dragOriginY = 0.0f;
     float m_dragOriginW = 0.0f;
     float m_dragOriginH = 0.0f;
+    // クロップ開始時の「映像が実際に映っている矩形」（クライアント座標）とクロップ値
+    RectF m_dragFitRect{};
+    float m_cropOriginLeft = 0.0f;
+    float m_cropOriginTop = 0.0f;
+    float m_cropOriginRight = 1.0f;
+    float m_cropOriginBottom = 1.0f;
 
     int m_hoverIndex = -1;
     int m_selectedIndex = -1;

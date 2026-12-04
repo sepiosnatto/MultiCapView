@@ -15,6 +15,7 @@ add_executable(MultiCapView WIN32
     src/App.cpp
     src/Renderer.cpp
     src/CaptureSource.cpp
+    src/AudioMixer.cpp
     src/WindowPicker.cpp
 )
 
@@ -41,6 +42,8 @@ target_link_libraries(MultiCapView PRIVATE
     d3dcompiler
     windowsapp
     dwmapi
+    mmdevapi
+    avrt
     user32
     gdi32
     ole32

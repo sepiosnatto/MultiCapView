@@ -10,7 +10,8 @@ namespace {
 constexpr char kShaderSource[] = R"(
 cbuffer RectCB : register(b0)
 {
-    float4 g_rect; // (x0, y0, x1, y1) in NDC
+    float4 g_rect;   // (x0, y0, x1, y1) in NDC
+    float4 g_uvRect; // (u0, v0, u1, v1) テクスチャ上の正規化矩形（トリミング）
 };
 
 struct VSOut
@@ -28,7 +29,7 @@ VSOut VSMain(uint vid : SV_VertexID)
                    lerp(g_rect.y, g_rect.w, uv.y),
                    0.0,
                    1.0);
-    o.uv = uv;
+    o.uv = lerp(g_uvRect.xy, g_uvRect.zw, uv);
     return o;
 }
 
@@ -259,7 +260,8 @@ bool Renderer::CreatePipeline() {
         return false;
     }
 
-    if (!CreateConstantBuffer(m_device.get(), 16, m_rectCB.put())) {
+    // 矩形 + UV 矩形（2 x float4 = 32 バイト）
+    if (!CreateConstantBuffer(m_device.get(), 32, m_rectCB.put())) {
         return false;
     }
     if (!CreateConstantBuffer(m_device.get(), 16, m_colorCB.put())) {
@@ -395,14 +397,18 @@ bool Renderer::BeginFrame(float r, float g, float b, float a) {
     return true;
 }
 
-void Renderer::UpdateRectConstant(RectF const& dest) {
+void Renderer::UpdateRectConstant(RectF const& dest, RectF const& uv) {
     const float width = static_cast<float>(std::max<UINT>(1, m_width));
     const float height = static_cast<float>(std::max<UINT>(1, m_height));
-    const float values[4] = {
+    const float values[8] = {
         dest.left / width * 2.0f - 1.0f,
         1.0f - dest.top / height * 2.0f,
         dest.right / width * 2.0f - 1.0f,
         1.0f - dest.bottom / height * 2.0f,
+        uv.left,
+        uv.top,
+        uv.right,
+        uv.bottom,
     };
     m_context->UpdateSubresource(m_rectCB.get(), 0, nullptr, values, 0, 0);
 }
@@ -411,15 +417,18 @@ void Renderer::UpdateColorConstant(float const color[4]) {
     m_context->UpdateSubresource(m_colorCB.get(), 0, nullptr, color, 0, 0);
 }
 
-void Renderer::DrawTexture(ID3D11ShaderResourceView* srv, RectF const& dest) {
+void Renderer::DrawTexture(ID3D11ShaderResourceView* srv, RectF const& dest, RectF const& uv) {
     if (!m_context || !srv) {
         return;
     }
     if (dest.Width() <= 0.0f || dest.Height() <= 0.0f) {
         return;
     }
+    if (uv.Width() <= 0.0f || uv.Height() <= 0.0f) {
+        return;
+    }
 
-    UpdateRectConstant(dest);
+    UpdateRectConstant(dest, uv);
 
     ID3D11Buffer* rectCB = m_rectCB.get();
     m_context->VSSetConstantBuffers(0, 1, &rectCB);
@@ -442,7 +451,7 @@ void Renderer::DrawSolid(RectF const& dest, float const color[4]) {
         return;
     }
 
-    UpdateRectConstant(dest);
+    UpdateRectConstant(dest, MakeRect(0.0f, 0.0f, 1.0f, 1.0f));
     UpdateColorConstant(color);
 
     ID3D11Buffer* rectCB = m_rectCB.get();

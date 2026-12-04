@@ -13,8 +13,38 @@ constexpr UINT kCommandAddSource = 1001;
 constexpr UINT kCommandClearSources = 1002;
 constexpr UINT kCommandExit = 1003;
 constexpr UINT kCommandRemoveSelected = 1004;
+// ソース（ウィンドウ）を右クリックしたときのメニュー
+constexpr UINT kCommandToggleAudio = 1101;
+constexpr UINT kCommandResetCrop = 1102;
+constexpr UINT kCommandBringToFront = 1103;
+constexpr UINT kCommandSendToBack = 1104;
+constexpr UINT kCommandRemoveSource = 1105;
 
 constexpr float kBorderThickness = 1.5f;
+constexpr float kCropEdgeBand = 10.0f; // Alt + ドラッグで辺を掴む範囲（ピクセル）
+constexpr float kMinCropSpan = 0.05f;  // クロップ後の最小の幅・高さ（テクスチャ比）
+
+// Alt + ドラッグで掴む辺
+constexpr int kCropLeft = 1 << 0;
+constexpr int kCropRight = 1 << 1;
+constexpr int kCropTop = 1 << 2;
+constexpr int kCropBottom = 1 << 3;
+
+// マウス位置から「どの辺を掴んでいるか」に合わせたカーソルを返す。
+HCURSOR CropEdgeCursor(int mask) {
+    const bool horizontal = (mask & (kCropLeft | kCropRight)) != 0;
+    const bool vertical = (mask & (kCropTop | kCropBottom)) != 0;
+    if (horizontal && vertical) {
+        const bool topLeftOrBottomRight =
+            ((mask & kCropLeft) && (mask & kCropTop)) ||
+            ((mask & kCropRight) && (mask & kCropBottom));
+        return LoadCursorW(nullptr, topLeftOrBottomRight ? IDC_SIZENWSE : IDC_SIZENESW);
+    }
+    if (horizontal) {
+        return LoadCursorW(nullptr, IDC_SIZEWE);
+    }
+    return LoadCursorW(nullptr, IDC_SIZENS);
+}
 
 void DrawRectOutline(Renderer& renderer, RectF const& box, float const color[4]) {
     const float l = box.left;
@@ -179,6 +209,14 @@ bool App::OnCreate() {
     BOOL darkTitleBar = TRUE;
     DwmSetWindowAttribute(m_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkTitleBar, sizeof(darkTitleBar));
 
+    // 音声（プロセスループバック + ミックス出力）は使えなくても起動は止めない。
+    // 使えない環境ではソースのメニューから音声を ON にしたときに理由を出す。
+    if (!m_audio.Start()) {
+        OutputDebugStringW(L"[MCV] 音声出力を開始できませんでした: ");
+        OutputDebugStringW(m_audio.LastError().c_str());
+        OutputDebugStringW(L"\n");
+    }
+
     UpdateTitle();
     return true;
 }
@@ -250,6 +288,14 @@ LRESULT App::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
         ResetDrag();
         return 0;
 
+    case WM_SYSCOMMAND:
+        // Alt を押しただけでメニューバーにフォーカスが移るのを止める。
+        // （Alt + ドラッグでトリミングするときに操作が切られないように）
+        if ((wParam & 0xFFF0u) == SC_KEYMENU) {
+            return 0;
+        }
+        break;
+
     case WM_GETMINMAXINFO: {
         auto* info = reinterpret_cast<MINMAXINFO*>(lParam);
         info->ptMinTrackSize.x = 640;
@@ -301,6 +347,7 @@ void App::OnPaint() {
 void App::OnDestroy() {
     m_running = false;
     ResetDrag();
+    m_audio.Stop();
     m_sources.clear();
     m_rtDevice = nullptr;
     m_renderer.Shutdown();
@@ -353,6 +400,9 @@ void App::Render() {
     const float hoverBorder[4] = { 0.55f, 0.60f, 0.68f, 1.0f };
     const float selectedBorder[4] = { 0.26f, 0.60f, 1.00f, 1.0f };
     const float placeholderColor[4] = { 0.10f, 0.11f, 0.13f, 1.0f };
+    const float cropMarkColor[4] = { 0.30f, 0.85f, 0.45f, 1.0f };
+    const float audioOnColor[4] = { 0.24f, 0.86f, 0.42f, 1.0f };
+    const float audioLostColor[4] = { 0.95f, 0.55f, 0.20f, 1.0f };
 
     for (size_t i = 0; i < m_sources.size(); ++i) {
         SourceItem& item = m_sources[i];
@@ -367,8 +417,12 @@ void App::Render() {
             : nullptr;
 
         if (texture) {
-            const float aspect = item.capture->ContentAspect();
-            m_renderer.DrawTexture(texture, FitInside(box, aspect));
+            // クロップ後の実効アスペクト比で枠内に収める（引き伸ばさない）。
+            const float aspect = EffectiveAspect(item);
+            m_renderer.DrawTexture(
+                texture,
+                FitInside(box, aspect),
+                MakeRect(item.cropLeft, item.cropTop, item.cropRight, item.cropBottom));
         } else {
             m_renderer.DrawSolid(box, placeholderColor);
         }
@@ -380,6 +434,31 @@ void App::Render() {
             border = hoverBorder;
         }
         DrawRectOutline(m_renderer, box, border);
+
+        // クロップしている辺を緑の線で示す（トリミング中であることが分かるように）
+        const float mark = 3.0f;
+        if (item.cropLeft > 0.001f) {
+            m_renderer.DrawSolid(MakeRect(box.left, box.top, box.left + mark, box.bottom), cropMarkColor);
+        }
+        if (item.cropRight < 0.999f) {
+            m_renderer.DrawSolid(MakeRect(box.right - mark, box.top, box.right, box.bottom), cropMarkColor);
+        }
+        if (item.cropTop > 0.001f) {
+            m_renderer.DrawSolid(MakeRect(box.left, box.top, box.right, box.top + mark), cropMarkColor);
+        }
+        if (item.cropBottom < 0.999f) {
+            m_renderer.DrawSolid(MakeRect(box.left, box.bottom - mark, box.right, box.bottom), cropMarkColor);
+        }
+
+        // 音声を出しているソースは右上に緑の点。取れなくなったらオレンジ。
+        if (item.audioEnabled) {
+            const float dotSize = 9.0f;
+            const float inset = 6.0f;
+            const bool active = m_audio.IsSourceActive(item.audioId);
+            m_renderer.DrawSolid(
+                MakeRect(box.right - inset - dotSize, box.top + inset, box.right - inset, box.top + inset + dotSize),
+                active ? audioOnColor : audioLostColor);
+        }
     }
 
     const HRESULT presentResult = m_renderer.EndFrame();
@@ -393,8 +472,10 @@ void App::PruneClosedSources() {
         CaptureSource* source = m_sources[i].capture.get();
         const bool dead = (!source) || source->IsClosed() || !IsWindow(source->TargetWindow());
         if (dead) {
+            StopSourceAudio(m_sources[i]);
             m_sources.erase(m_sources.begin() + static_cast<std::ptrdiff_t>(i));
             AdjustSelectionAfterRemoval(i);
+            UpdateTitle();
         } else {
             ++i;
         }
@@ -452,6 +533,7 @@ void App::AddSource() {
 
 void App::ClearSources() {
     m_sources.clear();
+    m_audio.RemoveAllSources();
     m_selectedIndex = -1;
     m_hoverIndex = -1;
     ResetDrag();
@@ -462,6 +544,7 @@ void App::RemoveSource(size_t index) {
     if (index >= m_sources.size()) {
         return;
     }
+    StopSourceAudio(m_sources[index]);
     m_sources.erase(m_sources.begin() + static_cast<std::ptrdiff_t>(index));
     AdjustSelectionAfterRemoval(index);
     ResetDrag();
@@ -557,6 +640,13 @@ void App::OnKeyDown(WPARAM key) {
         AddSource();
         return;
     }
+    if (!controlDown && key == 'M') {
+        // 選択中のソースの音声を ON / OFF
+        if (m_selectedIndex >= 0) {
+            ToggleSourceAudio(m_selectedIndex);
+        }
+        return;
+    }
     if (key == VK_DELETE || key == VK_BACK) {
         if (m_selectedIndex >= 0) {
             RemoveSource(static_cast<size_t>(m_selectedIndex));
@@ -607,14 +697,40 @@ void App::OnLeftButtonDown(POINT const& point) {
         return;
     }
 
-    const SourceItem& item = m_sources[static_cast<size_t>(hit)];
+    SourceItem& item = m_sources[static_cast<size_t>(hit)];
+
+    // Alt を押しながらなら、掴った辺をトリミングする（OBS の Alt + ドラッグ相当）
+    const bool altDown = (GetKeyState(VK_MENU) & 0x8000) != 0;
+    const int cropMask = altDown ? HitTestCropEdge(hit, point) : 0;
+
     m_dragIndex = hit;
-    m_dragCorner = HitTestCorner(hit, point);
     m_dragStart = point;
     m_dragOriginX = item.x;
     m_dragOriginY = item.y;
     m_dragOriginW = item.w;
     m_dragOriginH = item.h;
+
+    if (cropMask != 0) {
+        m_dragMode = DragMode::Crop;
+        m_cropMask = cropMask;
+        m_dragCorner = -1;
+
+        RectF box{};
+        if (GetSourceBoxPixels(hit, box)) {
+            m_dragFitRect = FitInside(box, EffectiveAspect(item));
+        } else {
+            m_dragFitRect = box;
+        }
+        m_cropOriginLeft = item.cropLeft;
+        m_cropOriginTop = item.cropTop;
+        m_cropOriginRight = item.cropRight;
+        m_cropOriginBottom = item.cropBottom;
+    } else {
+        m_cropMask = 0;
+        m_dragCorner = HitTestCorner(hit, point);
+        m_dragMode = (m_dragCorner >= 0) ? DragMode::Resize : DragMode::Move;
+    }
+
     SetCapture(m_hwnd);
 }
 
@@ -630,7 +746,8 @@ void App::OnLeftButtonUp(POINT const&) {
 void App::OnRightButtonUp(POINT const& point) {
     const int hit = HitTest(point);
     if (hit >= 0) {
-        RemoveSource(static_cast<size_t>(hit)); // 右クリックでそのソースを削除
+        // ソースの上では「音声」「トリミング」「最前面 / 最背面」「削除」のメニュー
+        ShowSourceContextMenu(hit, point);
         return;
     }
     ShowCanvasContextMenu(point);
@@ -639,6 +756,8 @@ void App::OnRightButtonUp(POINT const& point) {
 void App::ResetDrag() {
     m_dragIndex = -1;
     m_dragCorner = -1;
+    m_dragMode = DragMode::None;
+    m_cropMask = 0;
 }
 
 bool App::GetSourceBoxPixels(int index, RectF& box) const {
@@ -712,6 +831,11 @@ void App::ApplyDrag(POINT const& point) {
     const float clientHeight = static_cast<float>(std::max<LONG>(1, client.bottom - client.top));
 
     SourceItem& item = m_sources[static_cast<size_t>(m_dragIndex)];
+    if (m_dragMode == DragMode::Crop) {
+        ApplyCropDrag(point);
+        return;
+    }
+
     const float deltaX = static_cast<float>(point.x - m_dragStart.x) / clientWidth;
     const float deltaY = static_cast<float>(point.y - m_dragStart.y) / clientHeight;
 
@@ -763,6 +887,10 @@ void App::ApplyDrag(POINT const& point) {
 void App::UpdateCursor(POINT const& point) {
     if (m_dragIndex >= 0) {
         // ドラッグ中は操作に合ったカーソルを維持する
+        if (m_dragMode == DragMode::Crop) {
+            SetCursor(CropEdgeCursor(m_cropMask));
+            return;
+        }
         HCURSOR dragCursor = LoadCursorW(nullptr, IDC_SIZEALL);
         if (m_dragCorner == 0 || m_dragCorner == 3) {
             dragCursor = LoadCursorW(nullptr, IDC_SIZENWSE);
@@ -776,13 +904,19 @@ void App::UpdateCursor(POINT const& point) {
     HCURSOR cursor = LoadCursorW(nullptr, IDC_ARROW);
     const int hit = HitTest(point);
     if (hit >= 0) {
-        const int corner = HitTestCorner(hit, point);
-        if (corner == 0 || corner == 3) {
-            cursor = LoadCursorW(nullptr, IDC_SIZENWSE);
-        } else if (corner == 1 || corner == 2) {
-            cursor = LoadCursorW(nullptr, IDC_SIZENESW);
+        const bool altDown = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        if (altDown) {
+            const int mask = HitTestCropEdge(hit, point);
+            cursor = (mask != 0) ? CropEdgeCursor(mask) : LoadCursorW(nullptr, IDC_SIZEALL);
         } else {
-            cursor = LoadCursorW(nullptr, IDC_SIZEALL);
+            const int corner = HitTestCorner(hit, point);
+            if (corner == 0 || corner == 3) {
+                cursor = LoadCursorW(nullptr, IDC_SIZENWSE);
+            } else if (corner == 1 || corner == 2) {
+                cursor = LoadCursorW(nullptr, IDC_SIZENESW);
+            } else {
+                cursor = LoadCursorW(nullptr, IDC_SIZEALL);
+            }
         }
     }
     SetCursor(cursor);
@@ -793,6 +927,12 @@ void App::UpdateTitle() {
     if (!m_sources.empty()) {
         title += L" — ソース ";
         title += std::to_wstring(m_sources.size());
+        const int audioCount = CountAudioSources();
+        if (audioCount > 0) {
+            title += L"（音声 ";
+            title += std::to_wstring(audioCount);
+            title += L"）";
+        }
     }
     if (m_hwnd) {
         SetWindowTextW(m_hwnd, title.c_str());
@@ -820,6 +960,325 @@ void App::AdjustSelectionAfterRemoval(size_t removedIndex) {
     } else if (m_dragIndex > removed) {
         --m_dragIndex;
     }
+}
+
+void App::ShowSourceContextMenu(int index, POINT const& point) {
+    if (index < 0 || static_cast<size_t>(index) >= m_sources.size()) {
+        return;
+    }
+    SourceItem& item = m_sources[static_cast<size_t>(index)];
+    m_selectedIndex = index;
+
+    HMENU menu = CreatePopupMenu();
+    if (!menu) {
+        return;
+    }
+
+    const UINT audioFlags = MF_STRING | (item.audioEnabled ? static_cast<UINT>(MF_CHECKED) : 0u);
+    AppendMenuW(
+        menu,
+        audioFlags,
+        kCommandToggleAudio,
+        item.audioEnabled ? L"🔇 音声を止める（出力中）" : L"🔊 音声を出力する（ミュート中）");
+
+    AppendMenuW(
+        menu,
+        MF_STRING | (item.HasCrop() ? 0u : static_cast<UINT>(MF_GRAYED)),
+        kCommandResetCrop,
+        L"✂️ トリミングをリセット");
+
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+
+    // m_sources の後ろほど手前に描かれる
+    const bool canBringToFront = static_cast<size_t>(index) + 1 < m_sources.size();
+    const bool canSendToBack = index > 0;
+    AppendMenuW(
+        menu,
+        MF_STRING | (canBringToFront ? 0u : static_cast<UINT>(MF_GRAYED)),
+        kCommandBringToFront,
+        L"⬆️ 最前面へ移動");
+    AppendMenuW(
+        menu,
+        MF_STRING | (canSendToBack ? 0u : static_cast<UINT>(MF_GRAYED)),
+        kCommandSendToBack,
+        L"⬇️ 最背面へ移動");
+
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kCommandRemoveSource, L"🗑️ このソースを削除\tDel");
+
+    POINT screenPoint = point;
+    ClientToScreen(m_hwnd, &screenPoint);
+
+    const UINT command = TrackPopupMenuEx(
+        menu,
+        TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
+        screenPoint.x,
+        screenPoint.y,
+        m_hwnd,
+        nullptr);
+
+    DestroyMenu(menu);
+
+    if (command != 0) {
+        HandleSourceCommand(index, command);
+    }
+}
+
+void App::HandleSourceCommand(int index, UINT commandId) {
+    if (index < 0 || static_cast<size_t>(index) >= m_sources.size()) {
+        return;
+    }
+    switch (commandId) {
+    case kCommandToggleAudio:
+        ToggleSourceAudio(index);
+        break;
+    case kCommandResetCrop:
+        ResetSourceCrop(index);
+        break;
+    case kCommandBringToFront:
+        BringSourceToFront(index);
+        break;
+    case kCommandSendToBack:
+        SendSourceToBack(index);
+        break;
+    case kCommandRemoveSource:
+        RemoveSource(static_cast<size_t>(index));
+        break;
+    default:
+        break;
+    }
+}
+
+void App::ToggleSourceAudio(int index) {
+    if (index < 0 || static_cast<size_t>(index) >= m_sources.size()) {
+        return;
+    }
+    SourceItem& item = m_sources[static_cast<size_t>(index)];
+
+    if (item.audioEnabled) {
+        StopSourceAudio(item);
+        UpdateTitle();
+        return;
+    }
+
+    if (!item.capture) {
+        return;
+    }
+
+    DWORD processId = 0;
+    GetWindowThreadProcessId(item.capture->TargetWindow(), &processId);
+
+    std::wstring error;
+    const uint64_t id = m_audio.AddSource(processId, error);
+    if (id == 0) {
+        std::wstring message = L"このソースの音声を出力できませんでした。\n\n";
+        message += error.empty() ? L"原因が分かりませんでした。" : error;
+        message += L"\n\n・音声の取り出しは Windows 10 21H2（ビルド 20348）以降 / Windows 11 で使えます。\n";
+        message += L"・既定の出力デバイスが有効になっているかも確認してみてください。";
+        MessageBoxW(m_hwnd, message.c_str(), L"MultiCapView (MCV)", MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    item.audioEnabled = true;
+    item.audioId = id;
+    UpdateTitle();
+}
+
+void App::StopSourceAudio(SourceItem& item) {
+    if (item.audioId != 0) {
+        m_audio.RemoveSource(item.audioId);
+    }
+    item.audioId = 0;
+    item.audioEnabled = false;
+}
+
+int App::CountAudioSources() const {
+    int count = 0;
+    for (SourceItem const& item : m_sources) {
+        if (item.audioEnabled) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+void App::ResetSourceCrop(int index) {
+    if (index < 0 || static_cast<size_t>(index) >= m_sources.size()) {
+        return;
+    }
+    SourceItem& item = m_sources[static_cast<size_t>(index)];
+    item.cropLeft = 0.0f;
+    item.cropTop = 0.0f;
+    item.cropRight = 1.0f;
+    item.cropBottom = 1.0f;
+}
+
+void App::BringSourceToFront(int index) {
+    if (index < 0 || static_cast<size_t>(index) + 1 >= m_sources.size()) {
+        return;
+    }
+    const size_t from = static_cast<size_t>(index);
+    SourceItem item = std::move(m_sources[from]);
+    m_sources.erase(m_sources.begin() + static_cast<std::ptrdiff_t>(from));
+    m_sources.push_back(std::move(item));
+
+    m_selectedIndex = static_cast<int>(m_sources.size()) - 1;
+    m_hoverIndex = -1;
+    ResetDrag();
+}
+
+void App::SendSourceToBack(int index) {
+    if (index <= 0 || static_cast<size_t>(index) >= m_sources.size()) {
+        return;
+    }
+    const size_t from = static_cast<size_t>(index);
+    SourceItem item = std::move(m_sources[from]);
+    m_sources.erase(m_sources.begin() + static_cast<std::ptrdiff_t>(from));
+    m_sources.insert(m_sources.begin(), std::move(item));
+
+    m_selectedIndex = 0;
+    m_hoverIndex = -1;
+    ResetDrag();
+}
+
+float App::EffectiveAspect(SourceItem const& item) const {
+    float base = item.capture ? item.capture->ContentAspect() : (16.0f / 9.0f);
+    if (base <= 0.01f) {
+        base = 16.0f / 9.0f;
+    }
+    // クロップした部分だけを映すので、実効アスペクト比はクロップ幅 / 高さの比で変わる。
+    const float cropWidth = (std::max)(item.CropWidth(), 0.001f);
+    const float cropHeight = (std::max)(item.CropHeight(), 0.001f);
+    return base * (cropWidth / cropHeight);
+}
+
+int App::HitTestCropEdge(int index, POINT const& point) const {
+    RectF box{};
+    if (!GetSourceBoxPixels(index, box)) {
+        return 0;
+    }
+    if (box.Width() <= 2.0f || box.Height() <= 2.0f) {
+        return 0;
+    }
+
+    const float x = static_cast<float>(point.x);
+    const float y = static_cast<float>(point.y);
+    if (x < box.left - 2.0f || x > box.right + 2.0f ||
+        y < box.top - 2.0f || y > box.bottom + 2.0f) {
+        return 0;
+    }
+
+    int mask = 0;
+    if (std::fabs(x - box.left) <= kCropEdgeBand) {
+        mask |= kCropLeft;
+    }
+    if (std::fabs(x - box.right) <= kCropEdgeBand) {
+        mask |= kCropRight;
+    }
+    if (std::fabs(y - box.top) <= kCropEdgeBand) {
+        mask |= kCropTop;
+    }
+    if (std::fabs(y - box.bottom) <= kCropEdgeBand) {
+        mask |= kCropBottom;
+    }
+    return mask;
+}
+
+void App::ApplyCropDrag(POINT const& point) {
+    if (m_dragIndex < 0 || static_cast<size_t>(m_dragIndex) >= m_sources.size()) {
+        return;
+    }
+    SourceItem& item = m_sources[static_cast<size_t>(m_dragIndex)];
+
+    RECT client{};
+    GetClientRect(m_hwnd, &client);
+    const float clientWidth = static_cast<float>(std::max<LONG>(1, client.right - client.left));
+    const float clientHeight = static_cast<float>(std::max<LONG>(1, client.bottom - client.top));
+
+    const float originCropWidth = m_cropOriginRight - m_cropOriginLeft;
+    const float originCropHeight = m_cropOriginBottom - m_cropOriginTop;
+    const float fitWidth = m_dragFitRect.Width();
+    const float fitHeight = m_dragFitRect.Height();
+    if (originCropWidth <= 0.0f || originCropHeight <= 0.0f ||
+        fitWidth <= 2.0f || fitHeight <= 2.0f) {
+        return;
+    }
+
+    const float dx = static_cast<float>(point.x - m_dragStart.x);
+    const float dy = static_cast<float>(point.y - m_dragStart.y);
+
+    const float minWidthPx = (kMinCropSpan / originCropWidth) * fitWidth;
+    const float minHeightPx = (kMinCropSpan / originCropHeight) * fitHeight;
+    const float maxOutLeftPx = (m_cropOriginLeft / originCropWidth) * fitWidth;
+    const float maxOutRightPx = ((1.0f - m_cropOriginRight) / originCropWidth) * fitWidth;
+    const float maxOutTopPx = (m_cropOriginTop / originCropHeight) * fitHeight;
+    const float maxOutBottomPx = ((1.0f - m_cropOriginBottom) / originCropHeight) * fitHeight;
+
+    float left = m_dragFitRect.left;
+    float right = m_dragFitRect.right;
+    float top = m_dragFitRect.top;
+    float bottom = m_dragFitRect.bottom;
+
+    if (m_cropMask & kCropLeft) {
+        left = std::clamp(
+            m_dragFitRect.left + dx,
+            m_dragFitRect.left - maxOutLeftPx,
+            m_dragFitRect.right - minWidthPx);
+    }
+    if (m_cropMask & kCropRight) {
+        right = std::clamp(
+            m_dragFitRect.right + dx,
+            m_dragFitRect.left + minWidthPx,
+            m_dragFitRect.right + maxOutRightPx);
+    }
+    if (m_cropMask & kCropTop) {
+        top = std::clamp(
+            m_dragFitRect.top + dy,
+            m_dragFitRect.top - maxOutTopPx,
+            m_dragFitRect.bottom - minHeightPx);
+    }
+    if (m_cropMask & kCropBottom) {
+        bottom = std::clamp(
+            m_dragFitRect.bottom + dy,
+            m_dragFitRect.top + minHeightPx,
+            m_dragFitRect.bottom + maxOutBottomPx);
+    }
+
+    // 角を両側から掴んだときに潰れないようにする
+    if (right - left < minWidthPx) {
+        right = left + minWidthPx;
+    }
+    if (bottom - top < minHeightPx) {
+        bottom = top + minHeightPx;
+    }
+
+    // 「映像が映る矩形」の変化量を、クロップ値の変化に換算する。
+    const float fractionLeft = (left - m_dragFitRect.left) / fitWidth;
+    const float fractionRight = (right - m_dragFitRect.right) / fitWidth;
+    const float fractionTop = (top - m_dragFitRect.top) / fitHeight;
+    const float fractionBottom = (bottom - m_dragFitRect.bottom) / fitHeight;
+
+    item.cropLeft = std::clamp(m_cropOriginLeft + fractionLeft * originCropWidth, 0.0f, 1.0f);
+    item.cropRight = std::clamp(m_cropOriginRight + fractionRight * originCropWidth, 0.0f, 1.0f);
+    item.cropTop = std::clamp(m_cropOriginTop + fractionTop * originCropHeight, 0.0f, 1.0f);
+    item.cropBottom = std::clamp(m_cropOriginBottom + fractionBottom * originCropHeight, 0.0f, 1.0f);
+
+    if (item.cropRight - item.cropLeft < kMinCropSpan) {
+        item.cropRight = (std::min)(1.0f, item.cropLeft + kMinCropSpan);
+        item.cropLeft = (std::max)(0.0f, item.cropRight - kMinCropSpan);
+    }
+    if (item.cropBottom - item.cropTop < kMinCropSpan) {
+        item.cropBottom = (std::min)(1.0f, item.cropTop + kMinCropSpan);
+        item.cropTop = (std::max)(0.0f, item.cropBottom - kMinCropSpan);
+    }
+
+    // ボックスも新しい「映像が映る矩形」に合わせる（伸縮せず、掴んだ辺がマウスに従う）
+    const float spanWidth = (std::max)((right - left) / clientWidth, 0.001f);
+    const float spanHeight = (std::max)((bottom - top) / clientHeight, 0.001f);
+    item.x = (std::max)(0.0f, (std::min)(left / clientWidth, 1.0f - spanWidth));
+    item.y = (std::max)(0.0f, (std::min)(top / clientHeight, 1.0f - spanHeight));
+    item.w = (std::min)(spanWidth, 1.0f - item.x);
+    item.h = (std::min)(spanHeight, 1.0f - item.y);
 }
 
 } // namespace mcv
