@@ -2097,7 +2097,7 @@ LRESULT App::VolumeWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam
             0,
             L"STATIC",
             L"100%",
-            WS_CHILD | WS_VISIBLE | SS_RIGHT | SS_SINGLELINE,
+            WS_CHILD | WS_VISIBLE | SS_RIGHT | SS_CENTERIMAGE,
             0,
             0,
             static_cast<int>(240.0f * scale),
