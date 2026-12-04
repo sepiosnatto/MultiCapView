@@ -442,9 +442,9 @@ HRESULT VideoDeviceSource::OpenDevice() {
 
     // メディアソース側にも低遅延を伝える（IMFMediaSourceEx を持つソースのみ）。
     if (auto sourceEx = mediaSource.try_as<IMFMediaSourceEx>()) {
-        winrt::com_ptr<IMFAttributes> sourceAttributes;
-        if (SUCCEEDED(sourceEx->GetSourceAttributes(sourceAttributes.put())) && sourceAttributes) {
-            sourceAttributes->SetUINT32(MF_LOW_LATENCY, TRUE);
+        winrt::com_ptr<IMFAttributes> mediaSourceAttrs;
+        if (SUCCEEDED(sourceEx->GetSourceAttributes(mediaSourceAttrs.put())) && mediaSourceAttrs) {
+            mediaSourceAttrs->SetUINT32(MF_LOW_LATENCY, TRUE);
         }
     }
 
@@ -470,13 +470,9 @@ HRESULT VideoDeviceSource::OpenDevice() {
         return hr;
     }
 
-    // 念のため、作ったあとのリーダーの属性にも入れておく（失敗しても続行）。
-    if (lowLatencyEnabled) {
-        winrt::com_ptr<IMFAttributes> readerStore;
-        if (SUCCEEDED(reader->GetAttributes(readerStore.put())) && readerStore) {
-            readerStore->SetUINT32(MF_LOW_LATENCY, TRUE);
-        }
-    }
+    // 低遅延の指定はこの readerAttributes（ソースリーダー作成時の属性）で完結する。
+    // IMFSourceReader / IMFSourceReaderEx には GetAttributes がないため、
+    // 作成後にリーダー側へ設定し直す処理は持たない。
 
     // ネイティブのメディアタイプを走査し、1920x1080 以下で
     // 「解像度が最大 → 実効 FPS が最大 → 遅延の少ない形式」を選ぶ。
