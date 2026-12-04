@@ -171,6 +171,142 @@ private:
     size_t m_count = 0;
 };
 
+// PCM（整数 / float）をミキサー出力の float（インターリーブ）へ変換してリングへ積むための状態。
+// レート変換は線形補間で、パケットをまたぐ端数（srcPos）を繰り越す。
+// 単独の録音デバイス（InputCapture）と、映像と同じグラフのタップ（ExternalSource）で共有する。
+struct PcmConversion {
+    bool sourceIsFloat = false;
+    WORD sourceChannels = 0;
+    DWORD sourceRate = 0;
+    WORD sourceBytesPerSample = 2;
+    bool needsConvert = false;
+    double step = 1.0;   // 出力 1 サンプルあたりに進む入力位置（srcRate / dstRate）
+    double srcPos = 0.0; // 次のパケットへ繰り越す端数
+    std::vector<float> sourceScratch;
+    std::vector<float> convertScratch;
+};
+
+// 入力形式と出力形式から、変換の仕方を決める。
+void ConfigurePcmConversion(
+    PcmConversion& conversion,
+    bool isFloat,
+    WORD channels,
+    DWORD rate,
+    WORD bytesPerSample,
+    WORD targetChannels,
+    DWORD targetRate) {
+    conversion.sourceIsFloat = isFloat;
+    conversion.sourceChannels = channels;
+    conversion.sourceRate = rate;
+    conversion.sourceBytesPerSample = bytesPerSample;
+    conversion.needsConvert = (channels != targetChannels) || (rate != targetRate);
+    conversion.step = (rate > 0 && targetRate > 0)
+        ? static_cast<double>(rate) / static_cast<double>(targetRate)
+        : 1.0;
+    if (conversion.step <= 0.0) {
+        conversion.step = 1.0;
+    }
+    conversion.srcPos = 0.0;
+    conversion.sourceScratch.clear();
+    conversion.convertScratch.clear();
+}
+
+// 入力の PCM を float にして、チャンネル数とサンプリング周波数をミキサーの出力へ合わせる。
+void ConvertPcmToFloatRing(
+    BYTE const* data,
+    size_t frames,
+    PcmConversion& conversion,
+    WORD targetChannels,
+    SampleRing& ring) {
+    const size_t srcChannels = static_cast<size_t>(conversion.sourceChannels);
+    const size_t dstChannels = static_cast<size_t>(targetChannels);
+    if (data == nullptr || srcChannels == 0 || dstChannels == 0 || frames == 0) {
+        return;
+    }
+
+    const size_t srcSamples = frames * srcChannels;
+    if (conversion.sourceScratch.size() < srcSamples) {
+        conversion.sourceScratch.resize(srcSamples);
+    }
+
+    if (conversion.sourceIsFloat) {
+        std::memcpy(conversion.sourceScratch.data(), data, srcSamples * sizeof(float));
+    } else if (conversion.sourceBytesPerSample == 1) {
+        for (size_t i = 0; i < srcSamples; ++i) {
+            conversion.sourceScratch[i] = (static_cast<float>(data[i]) - 128.0f) / 128.0f;
+        }
+    } else if (conversion.sourceBytesPerSample == 2) {
+        const short* source = reinterpret_cast<short const*>(data);
+        for (size_t i = 0; i < srcSamples; ++i) {
+            conversion.sourceScratch[i] = static_cast<float>(source[i]) / 32768.0f;
+        }
+    } else if (conversion.sourceBytesPerSample == 3) {
+        // 24bit PCM（リトルエンディアン、符号付き）。上位 16bit を残す形で float にする。
+        for (size_t i = 0; i < srcSamples; ++i) {
+            BYTE const* sample = data + i * 3;
+            const int value = static_cast<int>(
+                (static_cast<uint32_t>(sample[2]) << 24) |
+                (static_cast<uint32_t>(sample[1]) << 16) |
+                (static_cast<uint32_t>(sample[0]) << 8));
+            conversion.sourceScratch[i] = static_cast<float>(static_cast<double>(value) / 2147483648.0);
+        }
+    } else if (conversion.sourceBytesPerSample == 4) {
+        const int* source = reinterpret_cast<int const*>(data);
+        for (size_t i = 0; i < srcSamples; ++i) {
+            conversion.sourceScratch[i] = static_cast<float>(static_cast<double>(source[i]) / 2147483648.0);
+        }
+    } else {
+        return;
+    }
+
+    if (!conversion.needsConvert) {
+        ring.Push(conversion.sourceScratch.data(), srcSamples);
+        return;
+    }
+
+    // 出力チャンネルごとに、どの入力チャンネルを使うか（足りないぶんは 0 / モノラルは複製）。
+    auto sourceChannelFor = [srcChannels](size_t channel) -> size_t {
+        if (channel == 0) {
+            return 0;
+        }
+        if (channel == 1) {
+            return (srcChannels > 1) ? 1 : 0;
+        }
+        return (channel < srcChannels) ? channel : 0;
+    };
+
+    conversion.convertScratch.clear();
+    const size_t capacity = static_cast<size_t>(static_cast<double>(frames) / conversion.step) + 2;
+    conversion.convertScratch.reserve(capacity * dstChannels);
+
+    double position = conversion.srcPos;
+    while (position < static_cast<double>(frames)) {
+        const size_t index0 = static_cast<size_t>(position);
+        if (index0 >= frames) {
+            break;
+        }
+        const double fraction = position - static_cast<double>(index0);
+        const size_t index1 = (index0 + 1 < frames) ? (index0 + 1) : index0;
+        const float blend = static_cast<float>(fraction);
+        for (size_t channel = 0; channel < dstChannels; ++channel) {
+            const size_t source = sourceChannelFor(channel);
+            const float a = conversion.sourceScratch[index0 * srcChannels + source];
+            const float b = conversion.sourceScratch[index1 * srcChannels + source];
+            conversion.convertScratch.push_back(a + (b - a) * blend);
+        }
+        position += conversion.step;
+    }
+    // 次のパケットへ、読み残した位置（端数）を繰り越す。
+    conversion.srcPos = position - static_cast<double>(frames);
+    if (conversion.srcPos < 0.0) {
+        conversion.srcPos = 0.0;
+    }
+
+    if (!conversion.convertScratch.empty()) {
+        ring.Push(conversion.convertScratch.data(), conversion.convertScratch.size());
+    }
+}
+
 // IActivateAudioInterfaceCompletionHandler の実装。
 // ActivateAudioInterfaceAsync は MTA のスレッドプールからこのコールバックを呼ぶので、
 // イベントを立てるだけにして、結果の取り出しは待っているスレッド側で行う。
@@ -605,6 +741,72 @@ public:
     std::wstring const& Error() const noexcept { return m_error; }
     SampleRing& Ring() noexcept { return m_ring; }
 
+    // ------------------------------------------------------------------
+    // 映像と同じ DirectShow グラフに同居するモード
+    // ------------------------------------------------------------------
+    // graph（映像側の IGraphBuilder）に
+    //   録音デバイス → SampleGrabber（PCM）→ NullRenderer
+    // を追加して接続する。Run / Stop は呼び出し側（映像側）が行う。
+    // 受け取った PCM は SetPushCallback で渡したコールバックへそのまま流す。
+    HRESULT AttachGraph(IGraphBuilder* graph, std::wstring& errorText) {
+        if (graph == nullptr) {
+            errorText = L"グラフが指定されていません";
+            return E_INVALIDARG;
+        }
+        if (m_thread.joinable()) {
+            errorText = L"この録音デバイスはすでに単独のグラフで開いています";
+            return E_UNEXPECTED;
+        }
+
+        m_externalMode = true;
+        m_running.store(false);
+        // 映像側と同じグラフを指す（参照を 1 つ持つ。単独モードのように自分で作ったグラフではない）
+        m_graph = nullptr;
+        graph->AddRef();
+        m_graph.attach(graph);
+
+        const HRESULT hr = OpenGraph();
+        if (FAILED(hr)) {
+            errorText = m_openMessage.empty()
+                ? (L"この録音デバイスを映像のグラフに接続できませんでした（" + FormatHresult(hr) + L"）")
+                : (m_openMessage + L"（" + FormatHresult(hr) + L"）");
+            // グラフは止めずに、このタップが追加したフィルタとコールバックだけを外す。
+            // （CloseGraph は同居モードでは IMediaControl::Stop を呼ばない）
+            // 未接続のフィルタを残すと、映像のグラフの Run に影響することがあるので取り除く。
+            if (m_graph) {
+                if (m_grabberFilter) {
+                    m_graph->RemoveFilter(m_grabberFilter.get());
+                }
+                if (m_nullRenderer) {
+                    m_graph->RemoveFilter(m_nullRenderer.get());
+                }
+                if (m_sourceFilter) {
+                    m_graph->RemoveFilter(m_sourceFilter.get());
+                }
+            }
+            CloseGraph();
+            m_externalMode = false;
+            return hr;
+        }
+        errorText.clear();
+        return S_OK;
+    }
+
+    void SetPushCallback(AudioPushCallback callback) { m_push = std::move(callback); }
+
+    // グラフを止めたあとに呼ぶ（この時点で映像側の IMediaControl は Stop 済み）。
+    // コールバックを外すので、以降は PCM が来ない。
+    void DetachGraph() {
+        if (!m_externalMode) {
+            return;
+        }
+        CloseGraph();
+        m_externalMode = false;
+    }
+
+    std::wstring const& SourceName() const noexcept { return m_sourceName; }
+    unsigned long long BytesReceived() const noexcept { return m_bytesReceived.load(); }
+
 private:
     // SampleGrabber のコールバック。InputCapture のメンバ関数の中（OpenGraph / CloseGraph）で
     // new・保持・Detach するため、使う前に完全型にしておく。
@@ -700,12 +902,12 @@ private:
         AudioLog(
             L"録音デバイスのキャプチャ開始: %s, %u ch / %lu Hz / %u bit → %u ch / %lu Hz%s",
             m_sourceName.empty() ? m_devicePath.c_str() : m_sourceName.c_str(),
-            static_cast<unsigned>(m_sourceChannels),
-            static_cast<unsigned long>(m_sourceRate),
-            static_cast<unsigned>(m_sourceBytesPerSample) * 8u,
+            static_cast<unsigned>(m_conv.sourceChannels),
+            static_cast<unsigned long>(m_conv.sourceRate),
+            static_cast<unsigned>(m_conv.sourceBytesPerSample) * 8u,
             static_cast<unsigned>(m_targetChannels),
             static_cast<unsigned long>(m_targetRate),
-            m_needsConvert ? L"（変換あり）" : L"");
+            m_conv.needsConvert ? L"（変換あり）" : L"");
 
         m_running.store(true);
         PublishReady(std::wstring());
@@ -1064,6 +1266,7 @@ private:
     }
 
     // グラフ（デバイス → SampleGrabber → NullRenderer）を組み立てる。
+    // 単独モード（Start）と、映像と同じグラフに同居するモード（AttachGraph）の両方で使う。
     HRESULT OpenGraph() {
         // 1) デバイス
         winrt::com_ptr<IMoniker> moniker;
@@ -1080,10 +1283,14 @@ private:
         }
 
         // 2) グラフ
-        hr = CoCreateInstance(
-            CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER, IID_IGraphBuilder, m_graph.put_void());
-        if (FAILED(hr) || !m_graph) {
-            return Fail(FAILED(hr) ? hr : E_NOINTERFACE, L"DirectShow のフィルタグラフを作成できませんでした");
+        //   同居モードでは m_graph に映像側のグラフが入っている（AttachGraph が渡している）。
+        //   その場合は作らずに、そのグラフへフィルタを追加する。
+        if (!m_graph) {
+            hr = CoCreateInstance(
+                CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER, IID_IGraphBuilder, m_graph.put_void());
+            if (FAILED(hr) || !m_graph) {
+                return Fail(FAILED(hr) ? hr : E_NOINTERFACE, L"DirectShow のフィルタグラフを作成できませんでした");
+            }
         }
         hr = CoCreateInstance(
             CLSID_CaptureGraphBuilder2,
@@ -1216,16 +1423,20 @@ private:
         //     （実機で「受信 0.0 KB」になった原因）。音声は NullRenderer に流していて映像の
         //     ような描画待ちが無いので、既定のクロックでも遅延は増えない。
         //     音声の遅延は、上の 6) のバッファ長の提案で抑える。
-        //     ※映像側（VideoDeviceSource）は今まで通り DisableGraphClock で外したままにする。
+        //     ※同居モードでは、映像側（VideoDeviceSource）もこの理由でクロックを外さない。
 
         // 11) 再生制御とイベント
-        hr = m_graph->QueryInterface(IID_IMediaControl, m_control.put_void());
-        if (FAILED(hr) || !m_control) {
-            return Fail(FAILED(hr) ? hr : E_NOINTERFACE, L"グラフの制御（IMediaControl）を取得できませんでした");
-        }
-        hr = m_graph->QueryInterface(IID_IMediaEvent, m_event.put_void());
-        if (FAILED(hr) || !m_event) {
-            m_event = nullptr;
+        //     同居モードではグラフの再生（Run）とイベントの処理は映像側が行うので、
+        //     ここでは取得しない（m_control->Stop() で映像まで止めてしまわないように）。
+        if (!m_externalMode) {
+            hr = m_graph->QueryInterface(IID_IMediaControl, m_control.put_void());
+            if (FAILED(hr) || !m_control) {
+                return Fail(FAILED(hr) ? hr : E_NOINTERFACE, L"グラフの制御（IMediaControl）を取得できませんでした");
+            }
+            hr = m_graph->QueryInterface(IID_IMediaEvent, m_event.put_void());
+            if (FAILED(hr) || !m_event) {
+                m_event = nullptr;
+            }
         }
 
         return S_OK;
@@ -1339,18 +1550,14 @@ private:
             return E_FAIL;
         }
 
-        m_sourceIsFloat = isFloat;
-        m_sourceBytesPerSample = static_cast<WORD>(bits / 8);
-        m_sourceChannels = format->nChannels;
-        m_sourceRate = format->nSamplesPerSec;
-        m_needsConvert = (m_sourceChannels != m_targetChannels) || (m_sourceRate != m_targetRate);
-        m_step = (m_sourceRate > 0 && m_targetRate > 0)
-            ? static_cast<double>(m_sourceRate) / static_cast<double>(m_targetRate)
-            : 1.0;
-        if (m_step <= 0.0) {
-            m_step = 1.0;
-        }
-        m_srcPos = 0.0;
+        ConfigurePcmConversion(
+            m_conv,
+            isFloat,
+            format->nChannels,
+            format->nSamplesPerSec,
+            static_cast<WORD>(bits / 8),
+            m_targetChannels,
+            m_targetRate);
         return S_OK;
     }
 
@@ -1362,7 +1569,9 @@ private:
             m_callbackRaw->Detach();
             m_callbackRaw = nullptr;
         }
-        if (m_control) {
+        // 同居モードのグラフ（映像側が持っている）は、ここでは止めない。
+        // Stop すると映像まで止まってしまう。
+        if (m_control && !m_externalMode) {
             m_control->Stop();
         }
 
@@ -1741,8 +1950,28 @@ private:
             // （「受信 0.0 KB」の切り分け用）。
             AudioLog(L"録音デバイスから最初の音声データを受信しました（%ld バイト）", length);
         }
+
+        // 映像と同じグラフに同居している場合は、変換・ミックスを AudioMixer 側に任せる。
+        // （受け取った PCM をそのまま、接続時に決まった形式と一緒に渡す）
+        if (m_externalMode) {
+            if (m_push) {
+                try {
+                    m_push(
+                        data,
+                        length,
+                        m_conv.sourceRate,
+                        m_conv.sourceChannels,
+                        static_cast<WORD>(m_conv.sourceBytesPerSample) * 8u,
+                        m_conv.sourceIsFloat);
+                } catch (...) {
+                    // 呼び出し先の例外を DirectShow のスレッドへ漏らさない
+                }
+            }
+            return;
+        }
+
         const size_t frameBytes =
-            static_cast<size_t>(m_sourceChannels) * static_cast<size_t>(m_sourceBytesPerSample);
+            static_cast<size_t>(m_conv.sourceChannels) * static_cast<size_t>(m_conv.sourceBytesPerSample);
         if (frameBytes == 0) {
             return;
         }
@@ -1754,94 +1983,9 @@ private:
     }
 
     // 入力の PCM を float にして、チャンネル数とサンプリング周波数をミキサーの出力へ合わせる。
+    // 変換の本体は ConvertPcmToFloatRing（映像と同じグラフのタップと共用）。
     void ConvertAndPush(BYTE const* data, size_t frames) {
-        const size_t srcChannels = static_cast<size_t>(m_sourceChannels);
-        const size_t dstChannels = static_cast<size_t>(m_targetChannels);
-        if (srcChannels == 0 || dstChannels == 0 || frames == 0) {
-            return;
-        }
-
-        const size_t srcSamples = frames * srcChannels;
-        if (m_sourceScratch.size() < srcSamples) {
-            m_sourceScratch.resize(srcSamples);
-        }
-
-        if (m_sourceIsFloat) {
-            std::memcpy(m_sourceScratch.data(), data, srcSamples * sizeof(float));
-        } else if (m_sourceBytesPerSample == 1) {
-            for (size_t i = 0; i < srcSamples; ++i) {
-                m_sourceScratch[i] = (static_cast<float>(data[i]) - 128.0f) / 128.0f;
-            }
-        } else if (m_sourceBytesPerSample == 2) {
-            const short* source = reinterpret_cast<short const*>(data);
-            for (size_t i = 0; i < srcSamples; ++i) {
-                m_sourceScratch[i] = static_cast<float>(source[i]) / 32768.0f;
-            }
-        } else if (m_sourceBytesPerSample == 3) {
-            // 24bit PCM（リトルエンディアン、符号付き）。上位 16bit を残す形で float にする。
-            for (size_t i = 0; i < srcSamples; ++i) {
-                BYTE const* sample = data + i * 3;
-                const int value = static_cast<int>(
-                    (static_cast<uint32_t>(sample[2]) << 24) |
-                    (static_cast<uint32_t>(sample[1]) << 16) |
-                    (static_cast<uint32_t>(sample[0]) << 8));
-                m_sourceScratch[i] = static_cast<float>(static_cast<double>(value) / 2147483648.0);
-            }
-        } else if (m_sourceBytesPerSample == 4) {
-            const int* source = reinterpret_cast<int const*>(data);
-            for (size_t i = 0; i < srcSamples; ++i) {
-                m_sourceScratch[i] = static_cast<float>(static_cast<double>(source[i]) / 2147483648.0);
-            }
-        } else {
-            return;
-        }
-
-        if (!m_needsConvert) {
-            m_ring.Push(m_sourceScratch.data(), srcSamples);
-            return;
-        }
-
-        // 出力チャンネルごとに、どの入力チャンネルを使うか（足りないぶんは 0 / モノラルは複製）。
-        auto sourceChannelFor = [srcChannels](size_t channel) -> size_t {
-            if (channel == 0) {
-                return 0;
-            }
-            if (channel == 1) {
-                return (srcChannels > 1) ? 1 : 0;
-            }
-            return (channel < srcChannels) ? channel : 0;
-        };
-
-        m_convertScratch.clear();
-        const size_t capacity = static_cast<size_t>(static_cast<double>(frames) / m_step) + 2;
-        m_convertScratch.reserve(capacity * dstChannels);
-
-        double position = m_srcPos;
-        while (position < static_cast<double>(frames)) {
-            const size_t index0 = static_cast<size_t>(position);
-            if (index0 >= frames) {
-                break;
-            }
-            const double fraction = position - static_cast<double>(index0);
-            const size_t index1 = (index0 + 1 < frames) ? (index0 + 1) : index0;
-            const float blend = static_cast<float>(fraction);
-            for (size_t channel = 0; channel < dstChannels; ++channel) {
-                const size_t source = sourceChannelFor(channel);
-                const float a = m_sourceScratch[index0 * srcChannels + source];
-                const float b = m_sourceScratch[index1 * srcChannels + source];
-                m_convertScratch.push_back(a + (b - a) * blend);
-            }
-            position += m_step;
-        }
-        // 次のパケットへ、読み残した位置（端数）を繰り越す。
-        m_srcPos = position - static_cast<double>(frames);
-        if (m_srcPos < 0.0) {
-            m_srcPos = 0.0;
-        }
-
-        if (!m_convertScratch.empty()) {
-            m_ring.Push(m_convertScratch.data(), m_convertScratch.size());
-        }
+        ConvertPcmToFloatRing(data, frames, m_conv, m_targetChannels, m_ring);
     }
 
     std::wstring m_devicePath;
@@ -1876,16 +2020,13 @@ private:
     winrt::com_ptr<ISampleGrabberCB> m_callback;
     GrabberCallback* m_callbackRaw = nullptr;
 
-    // 受け取る音声の形式（接続後に決まる）
-    bool m_sourceIsFloat = false;
-    WORD m_sourceChannels = 2;
-    DWORD m_sourceRate = 48000;
-    WORD m_sourceBytesPerSample = 2;
-    bool m_needsConvert = false;
-    double m_step = 1.0; // 入力 1 サンプルあたりに進む入力位置（srcRate / dstRate）
-    double m_srcPos = 0.0;
-    std::vector<float> m_sourceScratch;
-    std::vector<float> m_convertScratch;
+    // 受け取る音声の形式（接続後に決まる）と、ミキサー出力への変換の状態
+    PcmConversion m_conv;
+
+    // 映像と同じグラフに同居しているモード（AttachGraph）のとき true。
+    // このモードでは専用スレッドを立てず、グラフの Run / Stop は映像側が行う。
+    bool m_externalMode = false;
+    AudioPushCallback m_push; // 受け取った PCM の渡し先（AudioMixer::PushExternalAudio）
 };
 
 // SampleGrabber のコールバック本体（DirectShow のストリーミングスレッドから呼ばれる）。
@@ -1950,6 +2091,59 @@ std::vector<AudioInputDeviceEntry> EnumerateAudioInputDevices() {
     return devices;
 }
 
+// ---------------------------------------------------------------------------
+// AudioGraphTap（映像と同じ DirectShow グラフに録音デバイスを同居させる）
+// ---------------------------------------------------------------------------
+// 中身は InputCapture の「同居モード」をそのまま使う。単独の録音デバイスと同じ
+// デバイスの開き方・入力ミキサーの有効化・96000 Hz 優先の形式選び・20ms のバッファ提案を
+// 共有できる。受け取った PCM はコールバック（AudioMixer::PushExternalAudio）へ流す。
+struct AudioGraphTap::Impl {
+    std::wstring devicePath;
+    WORD targetChannels = 2;
+    DWORD targetRate = 48000;
+    AudioPushCallback push;
+    std::unique_ptr<InputCapture> capture;
+
+    HRESULT Attach(IGraphBuilder* graph, std::wstring& errorText) {
+        if (!capture) {
+            // InputCapture はミキサー出力の形式で作る（音声形式の候補選び・変換の目安）。
+            WAVEFORMATEX target{};
+            target.wFormatTag = WAVE_FORMAT_PCM;
+            target.nChannels = targetChannels;
+            target.nSamplesPerSec = targetRate;
+            target.wBitsPerSample = 16;
+            target.nBlockAlign = static_cast<WORD>(targetChannels * 2);
+            target.nAvgBytesPerSec = targetRate * target.nBlockAlign;
+            target.cbSize = 0;
+            capture = std::make_unique<InputCapture>(devicePath, target);
+        }
+        capture->SetPushCallback(push);
+        const HRESULT result = capture->AttachGraph(graph, errorText);
+        if (FAILED(result)) {
+            capture.reset();
+            return result;
+        }
+        AudioLog(
+            L"録音デバイスを映像と同じグラフに接続しました: %s（要求 %u ch / %lu Hz）",
+            capture->SourceName().empty() ? devicePath.c_str() : capture->SourceName().c_str(),
+            static_cast<unsigned>(targetChannels),
+            static_cast<unsigned long>(targetRate));
+        return S_OK;
+    }
+
+    void Detach() {
+        if (!capture) {
+            return;
+        }
+        const unsigned long long bytes = capture->BytesReceived();
+        capture->DetachGraph();
+        capture.reset();
+        AudioLog(
+            L"録音デバイスを映像のグラフから外しました（受信 %.1f KB）",
+            static_cast<double>(bytes) / 1024.0);
+    }
+};
+
 struct AudioMixer::Impl {
     std::thread m_thread;
     std::atomic<bool> m_stop{ false };
@@ -1967,9 +2161,23 @@ struct AudioMixer::Impl {
     // キャプチャデバイスの音声（録音デバイス）。キーはエンドポイント ID。
     std::map<std::wstring, std::shared_ptr<InputCapture>> m_inputCaptures;
     std::map<std::wstring, int> m_inputRefs;
-    // AddSource / AddInputSource が返した ID → どちらのキャプチャか
+
+    // 映像と同じ DirectShow グラフの録音デバイス（AudioGraphTap）から PushExternalAudio で
+    // 流し込まれる PCM。キーは CreateExternalSource が返した ID。
+    struct ExternalSource {
+        std::wstring label;
+        std::atomic<bool> muted{ true }; // 作った直後はミュート（音は出さない）
+        SampleRing ring;
+        PcmConversion conversion;
+        bool configured = false;       // 変換の設定をしたか（プッシュするスレッドだけが触る）
+        std::atomic<uint64_t> bytesReceived{ 0 };
+    };
+    std::map<uint64_t, std::shared_ptr<ExternalSource>> m_externalSources;
+
+    // AddSource / AddInputSource / CreateExternalSource が返した ID → どのキャプチャか
     struct SourceRef {
         bool isInput = false;
+        bool isExternal = false;
         DWORD processId = 0;
         std::wstring endpointId;
     };
@@ -1989,6 +2197,16 @@ struct AudioMixer::Impl {
 
     uint64_t AddSource(DWORD processId, std::wstring& errorText);
     uint64_t AddInputSource(std::wstring const& endpointId, std::wstring& errorText);
+    uint64_t CreateExternalSource(std::wstring const& label, std::wstring& errorText);
+    bool PushExternalAudio(
+        uint64_t sourceId,
+        BYTE const* data,
+        long length,
+        DWORD sampleRate,
+        WORD channels,
+        WORD bitsPerSample,
+        bool isFloat);
+    void SetExternalSourceMuted(uint64_t id, bool muted);
     void RemoveSource(uint64_t id);
     void RemoveAllSources();
     bool IsSourceActive(uint64_t id) const;
@@ -2046,6 +2264,7 @@ void AudioMixer::Impl::Stop() {
         std::lock_guard<std::mutex> lock(m_mutex);
         captures.swap(m_captures);
         inputCaptures.swap(m_inputCaptures);
+        m_externalSources.clear();
         m_refs.clear();
         m_inputRefs.clear();
         m_idToRef.clear();
@@ -2266,6 +2485,12 @@ void AudioMixer::Impl::MixLoop() {
                     entry.second->Ring().MixInto(mix.data(), static_cast<size_t>(available), channels);
                 }
             }
+            // 映像と同じグラフの録音デバイス（AudioGraphTap → PushExternalAudio）
+            for (auto& entry : m_externalSources) {
+                if (entry.second) {
+                    entry.second->ring.MixInto(mix.data(), static_cast<size_t>(available), channels);
+                }
+            }
         }
 
         if (m_isFloat) {
@@ -2412,6 +2637,128 @@ uint64_t AudioMixer::Impl::AddInputSource(std::wstring const& endpointId, std::w
     return id;
 }
 
+// 映像と同じ DirectShow グラフで動かす録音デバイスの受け口を作る。
+// 作った直後はミュート（音は出さない）なので、音声を出すときに SetExternalSourceMuted(id, false)。
+uint64_t AudioMixer::Impl::CreateExternalSource(std::wstring const& label, std::wstring& errorText) {
+    if (!m_started.load()) {
+        std::lock_guard<std::mutex> lock(m_initMutex);
+        errorText = m_error.empty() ? L"音声出力が初期化されていません。" : m_error;
+        return 0;
+    }
+
+    auto source = std::make_shared<ExternalSource>();
+    source->label = label;
+
+    std::lock_guard<std::mutex> lock(m_mutex);
+    // ほかの録音デバイスと同じく 2 秒ぶん。ミックス側が詰まっても取りこぼしにくいように。
+    source->ring.Reset(static_cast<size_t>(m_sampleRate) * static_cast<size_t>(m_channels) * 2);
+
+    const uint64_t id = m_nextId++;
+    SourceRef ref;
+    ref.isExternal = true;
+    m_idToRef[id] = ref;
+    m_externalSources[id] = source;
+
+    AudioLog(
+        L"録音デバイス（映像と同じグラフ）の受け口を作成: %s（id=%llu / %u ch / %lu Hz / ミュート）",
+        label.empty() ? L"(名前なし)" : label.c_str(),
+        static_cast<unsigned long long>(id),
+        static_cast<unsigned>(m_channels),
+        static_cast<unsigned long>(m_sampleRate));
+    return id;
+}
+
+// 映像と同じグラフの録音デバイスから届いた PCM をミックスへ流し込む。
+// 呼び出しは DirectShow のストリーミングスレッド（映像の BufferCB と同じ）。
+bool AudioMixer::Impl::PushExternalAudio(
+    uint64_t sourceId,
+    BYTE const* data,
+    long length,
+    DWORD sampleRate,
+    WORD channels,
+    WORD bitsPerSample,
+    bool isFloat) {
+    if (!m_started.load() || data == nullptr || length <= 0 || channels == 0) {
+        return false;
+    }
+
+    std::shared_ptr<ExternalSource> source;
+    WORD targetChannels = 0;
+    DWORD targetRate = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_externalSources.find(sourceId);
+        if (it == m_externalSources.end() || !it->second) {
+            return false;
+        }
+        source = it->second;
+        targetChannels = m_channels;
+        targetRate = m_sampleRate;
+    }
+
+    const uint64_t previousBytes = source->bytesReceived.fetch_add(static_cast<uint64_t>(length));
+    if (previousBytes == 0) {
+        AudioLog(
+            L"録音デバイス（映像と同じグラフ）から音声が届きました: %s（%lu Hz / %u ch / %u bit）",
+            source->label.empty() ? L"(名前なし)" : source->label.c_str(),
+            static_cast<unsigned long>(sampleRate),
+            static_cast<unsigned>(channels),
+            static_cast<unsigned>(bitsPerSample));
+    }
+
+    // ミュート中（音声 OFF）は変換もせず捨てる。ためると、ON にしたときに古い音が鳴る。
+    if (source->muted.load()) {
+        return true;
+    }
+
+    const WORD bytesPerSample = static_cast<WORD>(bitsPerSample / 8u);
+    const size_t frameBytes = static_cast<size_t>(channels) * static_cast<size_t>(bytesPerSample);
+    if (frameBytes == 0) {
+        return false;
+    }
+    const size_t frames = static_cast<size_t>(length) / frameBytes;
+    if (frames == 0) {
+        return false;
+    }
+
+    PcmConversion& conversion = source->conversion;
+    if (!source->configured ||
+        conversion.sourceChannels != channels ||
+        conversion.sourceRate != sampleRate ||
+        conversion.sourceBytesPerSample != bytesPerSample ||
+        conversion.sourceIsFloat != isFloat) {
+        ConfigurePcmConversion(
+            conversion, isFloat, channels, sampleRate, bytesPerSample, targetChannels, targetRate);
+        source->configured = true;
+        AudioLog(
+            L"録音デバイス（映像と同じグラフ）の音声をミックスします: %lu Hz / %u ch / %u bit → %lu Hz / %u ch",
+            static_cast<unsigned long>(sampleRate),
+            static_cast<unsigned>(channels),
+            static_cast<unsigned>(bitsPerSample),
+            static_cast<unsigned long>(targetRate),
+            static_cast<unsigned>(targetChannels));
+    }
+
+    ConvertPcmToFloatRing(data, frames, conversion, targetChannels, source->ring);
+    return true;
+}
+
+void AudioMixer::Impl::SetExternalSourceMuted(uint64_t id, bool muted) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto it = m_externalSources.find(id);
+    if (it == m_externalSources.end() || !it->second) {
+        return;
+    }
+    it->second->muted.store(muted);
+    if (!muted) {
+        // ON にした瞬間に前の残りを鳴らさない（新しい音声から鳴らす）。
+        it->second->ring.Clear();
+        AudioLog(
+            L"録音デバイス（映像と同じグラフ）の音声を出力します: %s",
+            it->second->label.empty() ? L"(名前なし)" : it->second->label.c_str());
+    }
+}
+
 void AudioMixer::Impl::RemoveSource(uint64_t id) {
     std::shared_ptr<ProcessCapture> stoppedProcess;
     std::shared_ptr<InputCapture> stoppedInput;
@@ -2424,7 +2771,9 @@ void AudioMixer::Impl::RemoveSource(uint64_t id) {
         const SourceRef ref = it->second;
         m_idToRef.erase(it);
 
-        if (ref.isInput) {
+        if (ref.isExternal) {
+            m_externalSources.erase(id);
+        } else if (ref.isInput) {
             auto count = m_inputRefs.find(ref.endpointId);
             if (count != m_inputRefs.end()) {
                 count->second -= 1;
@@ -2469,6 +2818,7 @@ void AudioMixer::Impl::RemoveAllSources() {
         std::lock_guard<std::mutex> lock(m_mutex);
         captures.swap(m_captures);
         inputCaptures.swap(m_inputCaptures);
+        m_externalSources.clear();
         m_refs.clear();
         m_inputRefs.clear();
         m_idToRef.clear();
@@ -2495,6 +2845,10 @@ bool AudioMixer::Impl::IsSourceActive(uint64_t id) const {
         return false;
     }
     const SourceRef& ref = it->second;
+    if (ref.isExternal) {
+        auto source = m_externalSources.find(id);
+        return source != m_externalSources.end() && source->second != nullptr;
+    }
     if (ref.isInput) {
         auto capture = m_inputCaptures.find(ref.endpointId);
         return capture != m_inputCaptures.end() && capture->second && capture->second->IsRunning();
@@ -2561,6 +2915,94 @@ std::wstring AudioMixer::LastError() const {
     }
     std::lock_guard<std::mutex> lock(m_impl->m_initMutex);
     return m_impl->m_error;
+}
+
+uint64_t AudioMixer::CreateExternalSource(std::wstring const& label, std::wstring& errorText) {
+    if (!m_impl) {
+        errorText = L"音声出力を初期化できていません。";
+        return 0;
+    }
+    return m_impl->CreateExternalSource(label, errorText);
+}
+
+bool AudioMixer::PushExternalAudio(
+    uint64_t sourceId,
+    BYTE const* data,
+    long length,
+    DWORD sampleRate,
+    WORD channels,
+    WORD bitsPerSample,
+    bool isFloat) {
+    if (!m_impl) {
+        return false;
+    }
+    return m_impl->PushExternalAudio(sourceId, data, length, sampleRate, channels, bitsPerSample, isFloat);
+}
+
+void AudioMixer::SetExternalSourceMuted(uint64_t id, bool muted) {
+    if (m_impl) {
+        m_impl->SetExternalSourceMuted(id, muted);
+    }
+}
+
+void AudioMixer::OutputFormat(WORD& channels, DWORD& sampleRate) const {
+    channels = 2;
+    sampleRate = 48000;
+    if (!m_impl) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(m_impl->m_mutex);
+    channels = m_impl->m_channels;
+    sampleRate = m_impl->m_sampleRate;
+}
+
+// ---------------------------------------------------------------------------
+// AudioGraphTap（映像と同じ DirectShow グラフに録音デバイスを同居させる）
+// ---------------------------------------------------------------------------
+AudioGraphTap::AudioGraphTap(std::wstring devicePath, WORD targetChannels, DWORD targetRate)
+    : m_impl(std::make_unique<Impl>()) {
+    m_impl->devicePath = std::move(devicePath);
+    m_impl->targetChannels = targetChannels;
+    m_impl->targetRate = targetRate;
+}
+
+AudioGraphTap::~AudioGraphTap() {
+    if (m_impl) {
+        m_impl->Detach();
+    }
+}
+
+void AudioGraphTap::SetPushCallback(AudioPushCallback callback) {
+    if (m_impl) {
+        m_impl->push = std::move(callback);
+    }
+}
+
+HRESULT AudioGraphTap::Attach(IGraphBuilder* graph, std::wstring& errorText) {
+    if (!m_impl) {
+        errorText = L"録音デバイスのタップを作成できていません。";
+        return E_OUTOFMEMORY;
+    }
+    return m_impl->Attach(graph, errorText);
+}
+
+void AudioGraphTap::Detach() {
+    if (m_impl) {
+        m_impl->Detach();
+    }
+}
+
+bool AudioGraphTap::IsAttached() const noexcept {
+    return m_impl && m_impl->capture != nullptr;
+}
+
+std::wstring const& AudioGraphTap::DeviceName() const noexcept {
+    static const std::wstring kEmpty;
+    return (m_impl && m_impl->capture) ? m_impl->capture->SourceName() : kEmpty;
+}
+
+unsigned long long AudioGraphTap::BytesReceived() const noexcept {
+    return (m_impl && m_impl->capture) ? m_impl->capture->BytesReceived() : 0ull;
 }
 
 } // namespace mcv

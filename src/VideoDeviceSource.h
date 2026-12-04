@@ -23,6 +23,7 @@
 
 #include "DirectShowCommon.h"
 #include "ICaptureSource.h"
+#include "AudioGraphTap.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -56,6 +57,33 @@ public:
     // Open が返った時点でグラフは実行中（最初のフレームを待っている状態）になっている。
     void Start(std::wstring const& devicePath, std::wstring title);
 
+    // 映像デバイスと録音デバイスを「1 つの同じ DirectShow グラフ」で開いて同時に Run する
+    // （AmarecTV と同じ構成）。USB キャプチャボードによっては、映像と音声を別のグラフで
+    // 開くと音声エンドポイントが起きず、音声が 1 バイトも届かないため。
+    //   audioDevicePath … 録音デバイスの DevicePath（空なら映像だけ）
+    //   audioPush       … 受け取った PCM の渡し先（AudioMixer::PushExternalAudio）
+    // 音声側の接続に失敗しても映像はそのまま開く（HasSharedAudio() が false になる）。
+    void StartWithAudio(
+        std::wstring const& devicePath,
+        std::wstring title,
+        std::wstring const& audioDevicePath,
+        AudioPushCallback audioPush,
+        WORD audioTargetChannels,
+        DWORD audioTargetRate);
+
+    // いま開いているグラフに録音デバイスが同居しているか。
+    bool HasSharedAudio() const noexcept { return m_sharedAudio.load(); }
+
+    // 同居している録音デバイスの名前（メニュー表示用。空なら不明）。
+    // Start / StartWithAudio が戻ったあとに呼ぶ（グラフ構築中に決まる）。
+    std::wstring SharedAudioName() const { return m_audioName; }
+
+    // 音声側の接続に失敗した理由（HasSharedAudio() が false のとき）。
+    std::wstring const& LastAudioError() const noexcept { return m_audioError; }
+
+    // このソースが開いている映像デバイスの DevicePath（音声を紐づけて開き直すときに使う）。
+    std::wstring const& DevicePath() const noexcept { return m_devicePath; }
+
     void Stop() override;
 
     HWND TargetWindow() const noexcept override { return nullptr; } // ウィンドウではない
@@ -85,6 +113,15 @@ private:
     // ワーカースレッド（COM を MTA で初期化し、グラフの構築 → 実行 → 後始末までを担う）。
     void WorkerThread();
 
+    // Start / StartWithAudio の共通処理。音声は空なら映像だけを開く。
+    void Begin(
+        std::wstring const& devicePath,
+        std::wstring title,
+        std::wstring const& audioDevicePath,
+        AudioPushCallback audioPush,
+        WORD audioTargetChannels,
+        DWORD audioTargetRate);
+
     // デバイスを開き、形式を選んでグラフ（SampleGrabber まで）を組み立てる。
     HRESULT OpenDevice();
     HRESULT ConnectGrabber(IPin* capturePin);
@@ -100,6 +137,16 @@ private:
     std::wstring m_devicePath;
     std::wstring m_title;
     std::wstring m_sourceName; // デバイスの FriendlyName（ログ用）
+
+    // --- 同じグラフに同居させる録音デバイス（ワーカースレッドだけが触る） ---
+    std::wstring m_audioDevicePath;      // 空なら映像だけ
+    AudioPushCallback m_audioPush;       // 受け取った PCM の渡し先
+    WORD m_audioTargetChannels = 2;      // ミキサー出力の形式（音声形式の候補選びに使う）
+    DWORD m_audioTargetRate = 48000;
+    std::unique_ptr<AudioGraphTap> m_audioTap;
+    std::atomic<bool> m_sharedAudio{ false };
+    std::wstring m_audioName;  // 同居している録音デバイスの FriendlyName（ログ・表示用）
+    std::wstring m_audioError; // 音声側の接続に失敗した理由（Start から戻る前に決まる）
 
     // --- DirectShow グラフ（ワーカースレッドだけが触る） ---
     winrt::com_ptr<IGraphBuilder> m_graph;

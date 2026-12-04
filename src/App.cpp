@@ -137,6 +137,34 @@ std::wstring TruncateMenuText(std::wstring const& text, size_t maxLength) {
     return text.substr(0, maxLength - 1) + L"…";
 }
 
+// 大文字・小文字を無視して比べるための小文字化（録音デバイス名の照合に使う）。
+std::wstring LowercaseCopy(std::wstring const& text) {
+    std::wstring lowered = text;
+    if (!lowered.empty()) {
+        ::CharLowerBuffW(lowered.data(), static_cast<DWORD>(lowered.size()));
+    }
+    return lowered;
+}
+
+// 映像キャプチャデバイス名を含む録音デバイスを 1 台探す。
+//   例：「MiraBox Video Capture」→「デジタル オーディオ インターフェイス (MiraBox Video Capture)」
+// USB キャプチャボードは、映像と音声が同じ名前を含む別のデバイス（moniker）として見える。
+bool FindMatchingAudioDevice(std::wstring const& videoName, AudioInputDeviceEntry& matched) {
+    if (videoName.empty()) {
+        return false;
+    }
+    const std::wstring needle = LowercaseCopy(videoName);
+    std::vector<AudioInputDeviceEntry> devices = EnumerateAudioInputDevices();
+    for (AudioInputDeviceEntry const& device : devices) {
+        const std::wstring haystack = LowercaseCopy(device.friendlyName);
+        if (haystack.find(needle) != std::wstring::npos) {
+            matched = device;
+            return true;
+        }
+    }
+    return false;
+}
+
 // 音声を開始できなかったときの案内（ウィンドウの音声 / 録音デバイスの音声で文面を変える）。
 void ShowAudioStartError(HWND owner, std::wstring const& error, bool inputDevice) {
     std::wstring message = L"このソースの音声を出力できませんでした。\n\n";
@@ -610,7 +638,7 @@ void App::PruneClosedSources() {
             }
         }
         if (dead) {
-            StopSourceAudio(m_sources[i]);
+            StopSourceAudio(m_sources[i], true);
             m_sources.erase(m_sources.begin() + static_cast<std::ptrdiff_t>(i));
             AdjustSelectionAfterRemoval(i);
             UpdateTitle();
@@ -699,13 +727,54 @@ void App::AddCaptureDevice() {
     }
 
     const VideoDeviceEntry entry = devices[index];
+
+    // 同じ名前を含む録音デバイス（「デジタル オーディオ インターフェイス (MiraBox Video Capture)」など）が
+    // あれば、音声として自動で紐づける。映像と音声を 1 つの DirectShow グラフで開くので、AmarecTV と
+    // 同じように「サウンド → 入力」のメーターも動く（音声の出力は初期状態では OFF）。
+    AudioInputDeviceEntry matchedAudio;
+    const bool hasMatchedAudio = FindMatchingAudioDevice(entry.friendlyName, matchedAudio);
+
+    WORD audioChannels = 2;
+    DWORD audioRate = 48000;
+    m_audio.OutputFormat(audioChannels, audioRate);
+
+    uint64_t externalAudioId = 0;
+    AudioPushCallback audioPush;
+    if (hasMatchedAudio) {
+        std::wstring audioError;
+        externalAudioId = m_audio.CreateExternalSource(matchedAudio.friendlyName, audioError); // ミュートで作られる
+        if (externalAudioId != 0) {
+            audioPush = [this, externalAudioId](
+                            BYTE const* data,
+                            long length,
+                            DWORD sampleRate,
+                            WORD channelCount,
+                            WORD bitsPerSample,
+                            bool isFloat) {
+                m_audio.PushExternalAudio(
+                    externalAudioId, data, length, sampleRate, channelCount, bitsPerSample, isFloat);
+            };
+        }
+    }
+
     auto source = std::make_unique<VideoDeviceSource>();
     try {
-        source->Start(entry.devicePath, entry.friendlyName);
+        if (externalAudioId != 0) {
+            source->StartWithAudio(
+                entry.devicePath, entry.friendlyName, matchedAudio.id, audioPush, audioChannels, audioRate);
+        } else {
+            source->Start(entry.devicePath, entry.friendlyName);
+        }
     } catch (winrt::hresult_error const& error) {
+        if (externalAudioId != 0) {
+            m_audio.RemoveSource(externalAudioId);
+        }
         ShowDeviceCaptureError(m_hwnd, entry, error);
         return;
     } catch (...) {
+        if (externalAudioId != 0) {
+            m_audio.RemoveSource(externalAudioId);
+        }
         MessageBoxW(
             m_hwnd,
             L"キャプチャデバイスの開始中に予期しないエラーが発生しました。",
@@ -714,8 +783,24 @@ void App::AddCaptureDevice() {
         return;
     }
 
+    // 音声側の接続に失敗していたら、受け口は片付ける（映像はそのまま使う）。
+    bool sharedAudio = false;
+    if (externalAudioId != 0) {
+        sharedAudio = source->HasSharedAudio();
+        if (!sharedAudio) {
+            m_audio.RemoveSource(externalAudioId);
+            externalAudioId = 0;
+        }
+    }
+
     SourceItem item;
     item.capture = std::move(source);
+    item.audioDeviceId = hasMatchedAudio ? matchedAudio.id : std::wstring();
+    item.audioDeviceName = hasMatchedAudio ? matchedAudio.friendlyName : std::wstring();
+    item.audioId = externalAudioId;
+    item.audioSharedGraph = sharedAudio;
+    item.audioEnabled = false; // 音声は初期状態では OFF（同居させているだけで鳴らさない）
+
     PlaceNewSource(item);
     m_sources.push_back(std::move(item));
     m_selectedIndex = static_cast<int>(m_sources.size()) - 1;
@@ -735,7 +820,7 @@ void App::RemoveSource(size_t index) {
     if (index >= m_sources.size()) {
         return;
     }
-    StopSourceAudio(m_sources[index]);
+    StopSourceAudio(m_sources[index], true);
     m_sources.erase(m_sources.begin() + static_cast<std::ptrdiff_t>(index));
     AdjustSelectionAfterRemoval(index);
     ResetDrag();
@@ -1316,6 +1401,9 @@ void App::ShowSourceContextMenu(int index, POINT const& point) {
             if (!item.audioDeviceName.empty()) {
                 header += L" ｜ 音声: ";
                 header += EscapeMenuText(TruncateMenuText(item.audioDeviceName, 40));
+                if (item.audioSharedGraph) {
+                    header += L"（同じグラフ）";
+                }
             }
         }
         InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING | MF_DISABLED, 0, header.c_str());
@@ -1417,7 +1505,7 @@ void App::StartSourceAudio(int index) {
         return;
     }
 
-    // 2) キャプチャデバイスのソース: 紐づけた録音デバイスを共有モードで取る。
+    // 2) キャプチャデバイスのソース: 紐づけた録音デバイスを取る。
     if (item.audioDeviceId.empty()) {
         MessageBoxW(
             m_hwnd,
@@ -1430,6 +1518,45 @@ void App::StartSourceAudio(int index) {
         return;
     }
 
+    // 映像キャプチャデバイスのソースは、録音デバイスを「映像と同じ DirectShow グラフ」で開く。
+    // （AmarecTV と同じ構成。別のグラフで開くと音声が届かないキャプチャボードがあるため）
+    if (dynamic_cast<VideoDeviceSource*>(item.capture.get()) != nullptr) {
+        // すでに同じグラフに入っている: ミュートを外すだけで済む（映像は途切れない）。
+        if (item.audioSharedGraph && item.audioId != 0) {
+            m_audio.SetExternalSourceMuted(item.audioId, false);
+            item.audioEnabled = true;
+            UpdateTitle();
+            return;
+        }
+
+        // まだ映像だけで開いている: 音声を同居させて開き直す（映像が一瞬途切れる）。
+        std::wstring error;
+        if (RestartVideoDevice(item, item.audioDeviceId, error)) {
+            m_audio.SetExternalSourceMuted(item.audioId, false);
+            item.audioEnabled = true;
+            UpdateTitle();
+            return;
+        }
+
+        // 同じグラフで開けなかったので、従来どおり別のグラフで録音デバイスを開く。
+        std::wstring fallbackError;
+        const uint64_t fallbackId = m_audio.AddInputSource(item.audioDeviceId, fallbackError);
+        if (fallbackId != 0) {
+            item.audioEnabled = true;
+            item.audioId = fallbackId;
+            item.audioSharedGraph = false;
+            UpdateTitle();
+            return;
+        }
+
+        std::wstring message = error.empty() ? fallbackError : error;
+        if (!error.empty() && !fallbackError.empty()) {
+            message += L"\n（別のグラフでも開けませんでした: " + fallbackError + L"）";
+        }
+        ShowAudioStartError(m_hwnd, message, true);
+        return;
+    }
+
     std::wstring error;
     const uint64_t id = m_audio.AddInputSource(item.audioDeviceId, error);
     if (id == 0) {
@@ -1438,6 +1565,7 @@ void App::StartSourceAudio(int index) {
     }
     item.audioEnabled = true;
     item.audioId = id;
+    item.audioSharedGraph = false;
     UpdateTitle();
 }
 
@@ -1448,6 +1576,64 @@ void App::SetSourceAudioDevice(int index, std::wstring deviceId, std::wstring de
     }
     SourceItem& item = m_sources[static_cast<size_t>(index)];
     const bool wasEnabled = item.audioEnabled;
+
+    // 映像キャプチャデバイスのソースは、録音デバイスを同じグラフに入れて開き直す。
+    if (dynamic_cast<VideoDeviceSource*>(item.capture.get()) != nullptr) {
+        // 同じデバイスを選び直しただけなら、グラフを組み直さない。
+        if (deviceId == item.audioDeviceId && !deviceId.empty() && item.audioSharedGraph) {
+            if (wasEnabled) {
+                m_audio.SetExternalSourceMuted(item.audioId, false);
+            }
+            return;
+        }
+
+        item.audioDeviceId = std::move(deviceId);
+        item.audioDeviceName = std::move(deviceName);
+
+        std::wstring error;
+        if (!item.audioDeviceId.empty()) {
+            if (RestartVideoDevice(item, item.audioDeviceId, error)) {
+                // 音声を出していたソースは、新しいデバイスでそのまま出し直す。
+                m_audio.SetExternalSourceMuted(item.audioId, !wasEnabled);
+                item.audioEnabled = wasEnabled;
+                UpdateTitle();
+                return;
+            }
+
+            // 同じグラフで開けなかった: 別のグラフで音声だけ取る。
+            std::wstring fallbackError;
+            const uint64_t fallbackId = m_audio.AddInputSource(item.audioDeviceId, fallbackError);
+            if (fallbackId != 0) {
+                item.audioId = fallbackId;
+                item.audioSharedGraph = false;
+                item.audioEnabled = wasEnabled;
+                if (!wasEnabled) {
+                    m_audio.RemoveSource(fallbackId);
+                    item.audioId = 0;
+                }
+                UpdateTitle();
+                return;
+            }
+
+            std::wstring message = error.empty() ? fallbackError : error;
+            if (!error.empty() && !fallbackError.empty()) {
+                message += L"\n（別のグラフでも開けませんでした: " + fallbackError + L"）";
+            }
+            ShowAudioStartError(m_hwnd, message, true);
+            item.audioEnabled = false;
+            UpdateTitle();
+            return;
+        }
+
+        // 「なし（ミュート）」: 音声を外したグラフで映像を開き直す。
+        if (item.audioSharedGraph || item.audioId != 0) {
+            RestartVideoDevice(item, std::wstring(), error);
+        }
+        item.audioEnabled = false;
+        item.audioSharedGraph = false;
+        UpdateTitle();
+        return;
+    }
 
     // 選び直すときはいったん止める（別のデバイスの音が混ざらないように）。
     if (wasEnabled) {
@@ -1465,11 +1651,117 @@ void App::SetSourceAudioDevice(int index, std::wstring deviceId, std::wstring de
     UpdateTitle();
 }
 
-void App::StopSourceAudio(SourceItem& item) {
+// 映像キャプチャデバイスのソースを、録音デバイスを「同じ DirectShow グラフ」に同居させて開き直す。
+// audioDeviceId が空なら音声なしのグラフにする。
+bool App::RestartVideoDevice(SourceItem& item, std::wstring const& audioDeviceId, std::wstring& errorText) {
+    auto* videoSource = dynamic_cast<VideoDeviceSource*>(item.capture.get());
+    if (videoSource == nullptr) {
+        errorText = L"このソースは映像キャプチャデバイスではありません。";
+        return false;
+    }
+
+    const std::wstring devicePath = videoSource->DevicePath();
+    const std::wstring title = videoSource->Title();
+
+    // 前の音声（別グラフで開いていたもの・同居で使っていた受け口）を止める。
     if (item.audioId != 0) {
         m_audio.RemoveSource(item.audioId);
+        item.audioId = 0;
     }
-    item.audioId = 0;
+    item.audioSharedGraph = false;
+
+    // 同じデバイスを二重に開けないよう、先に止める。
+    item.capture->Stop();
+
+    auto replacement = std::make_unique<VideoDeviceSource>();
+    if (audioDeviceId.empty()) {
+        try {
+            replacement->Start(devicePath, title);
+        } catch (winrt::hresult_error const& error) {
+            errorText = error.message().c_str();
+            return false;
+        }
+        item.capture = std::move(replacement);
+        return true;
+    }
+
+    // 同居する音声の受け口を先に作る（ミュート状態で作られる）。
+    WORD channels = 2;
+    DWORD rate = 48000;
+    m_audio.OutputFormat(channels, rate);
+    std::wstring audioError;
+    const uint64_t externalId = m_audio.CreateExternalSource(item.audioDeviceName, audioError);
+
+    if (externalId != 0) {
+        AudioPushCallback push = [this, externalId](
+                                      BYTE const* data,
+                                      long length,
+                                      DWORD sampleRate,
+                                      WORD channelCount,
+                                      WORD bitsPerSample,
+                                      bool isFloat) {
+            m_audio.PushExternalAudio(
+                externalId, data, length, sampleRate, channelCount, bitsPerSample, isFloat);
+        };
+
+        try {
+            replacement->StartWithAudio(devicePath, title, audioDeviceId, push, channels, rate);
+        } catch (winrt::hresult_error const& error) {
+            m_audio.RemoveSource(externalId);
+            errorText = error.message().c_str();
+            // 映像だけでも戻しておく（音声が理由で映像を失わないように）。
+            auto plain = std::make_unique<VideoDeviceSource>();
+            try {
+                plain->Start(devicePath, title);
+                item.capture = std::move(plain);
+            } catch (...) {
+                // 映像も開けない: 停止したまま（ソースは残る）
+            }
+            return false;
+        }
+
+        if (!replacement->HasSharedAudio()) {
+            // 映像は開いたが、音声を同じグラフに入れられなかった。
+            errorText = replacement->LastAudioError();
+            if (errorText.empty()) {
+                errorText = L"この録音デバイスを映像と同じグラフに接続できませんでした。";
+            }
+            m_audio.RemoveSource(externalId);
+            item.capture = std::move(replacement);
+            return false;
+        }
+
+        item.capture = std::move(replacement);
+        item.audioId = externalId;
+        item.audioSharedGraph = true;
+        return true;
+    }
+
+    // ミキサーが使えない（音声出力が初期化されていない）: 映像だけ開く。
+    errorText = audioError;
+    try {
+        replacement->Start(devicePath, title);
+    } catch (winrt::hresult_error const& error) {
+        errorText = error.message().c_str();
+        return false;
+    }
+    item.capture = std::move(replacement);
+    return false;
+}
+
+void App::StopSourceAudio(SourceItem& item, bool releaseSharedAudio) {
+    if (item.audioId != 0) {
+        if (item.audioSharedGraph && !releaseSharedAudio) {
+            // 映像と同じグラフはそのまま（音声エンドポイントを起こしたまま）にして、出力だけ止める。
+            m_audio.SetExternalSourceMuted(item.audioId, true);
+        } else {
+            m_audio.RemoveSource(item.audioId);
+            item.audioId = 0;
+        }
+    }
+    if (releaseSharedAudio) {
+        item.audioSharedGraph = false;
+    }
     item.audioEnabled = false;
 }
 

@@ -48,9 +48,13 @@ private:
         bool audioEnabled = false;
         uint64_t audioId = 0;
         // キャプチャデバイスのソースに紐づけた録音デバイス（空なら未選択）。
-        // audioDeviceId は IMMDevice のエンドポイント ID、audioDeviceName はメニュー表示用。
+        // audioDeviceId は録音デバイスの DevicePath、audioDeviceName はメニュー表示用。
         std::wstring audioDeviceId;
         std::wstring audioDeviceName;
+        // 録音デバイスを「映像と同じ DirectShow グラフ」で開いているか。
+        // true のとき audioId は AudioMixer の外部ソース（映像グラフのタップが PCM を流し込む）。
+        // 音声 ON / OFF はミュートの切り替えだけで済み、グラフを組み直さない。
+        bool audioSharedGraph = false;
 
         float CropWidth() const noexcept { return cropRight - cropLeft; }
         float CropHeight() const noexcept { return cropBottom - cropTop; }
@@ -96,7 +100,12 @@ private:
     void ToggleSourceAudio(int index);
     void StartSourceAudio(int index);
     void SetSourceAudioDevice(int index, std::wstring deviceId, std::wstring deviceName);
-    void StopSourceAudio(SourceItem& item);
+    // releaseSharedAudio … ソースを消すときに true（同居している受け口も AudioMixer から外す）。
+    //                      false なら映像のグラフはそのままで、音声の出力だけ止める。
+    void StopSourceAudio(SourceItem& item, bool releaseSharedAudio = false);
+    // 映像キャプチャデバイスのソースを、録音デバイスを同じグラフに同居させて開き直す。
+    // audioDeviceId が空なら音声なしのグラフにする。失敗したら errorText に理由を入れる。
+    bool RestartVideoDevice(SourceItem& item, std::wstring const& audioDeviceId, std::wstring& errorText);
     int CountAudioSources() const;
 
     // トリミング

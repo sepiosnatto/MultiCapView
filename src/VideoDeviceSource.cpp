@@ -268,6 +268,32 @@ VideoDeviceSource::~VideoDeviceSource() {
 }
 
 void VideoDeviceSource::Start(std::wstring const& devicePath, std::wstring title) {
+    Begin(devicePath, std::move(title), std::wstring(), AudioPushCallback(), 2, 48000);
+}
+
+void VideoDeviceSource::StartWithAudio(
+    std::wstring const& devicePath,
+    std::wstring title,
+    std::wstring const& audioDevicePath,
+    AudioPushCallback audioPush,
+    WORD audioTargetChannels,
+    DWORD audioTargetRate) {
+    Begin(
+        devicePath,
+        std::move(title),
+        audioDevicePath,
+        std::move(audioPush),
+        audioTargetChannels,
+        audioTargetRate);
+}
+
+void VideoDeviceSource::Begin(
+    std::wstring const& devicePath,
+    std::wstring title,
+    std::wstring const& audioDevicePath,
+    AudioPushCallback audioPush,
+    WORD audioTargetChannels,
+    DWORD audioTargetRate) {
     if (devicePath.empty()) {
         throw winrt::hresult_error(E_INVALIDARG, L"キャプチャデバイスの指定が空です。");
     }
@@ -278,6 +304,13 @@ void VideoDeviceSource::Start(std::wstring const& devicePath, std::wstring title
     m_devicePath = devicePath;
     m_title = std::move(title);
     m_sourceName.clear();
+    m_audioDevicePath = audioDevicePath;
+    m_audioPush = std::move(audioPush);
+    m_audioTargetChannels = (audioTargetChannels > 0) ? audioTargetChannels : 2;
+    m_audioTargetRate = (audioTargetRate > 0) ? audioTargetRate : 48000;
+    m_audioName.clear();
+    m_audioError.clear();
+    m_sharedAudio.store(false);
     m_stopped.store(false);
     m_closed.store(false);
     m_framesRead.store(0);
@@ -686,10 +719,48 @@ HRESULT VideoDeviceSource::OpenDevice() {
         m_uploadedSerial = 0;
     }
 
-    // 8) リファレンスクロックを外す（タイムスタンプ待ち・先読みをゼロにする）
-    const HRESULT clockResult = ds::DisableGraphClock(m_graph.get());
-    if (FAILED(clockResult)) {
-        DebugLog(L"リファレンスクロックを外せませんでした (0x%08X)", static_cast<unsigned int>(clockResult));
+    // 7.5) 録音デバイスを「同じグラフ」に同居させる（AmarecTV と同じ 1 つの IGraphBuilder）。
+    //      映像と音声を 1 回の m_control->Run() で同時に開始する。USB キャプチャボードによっては、
+    //      映像と音声を別のグラフで開くと音声エンドポイントが起きず、音声が 1 バイトも届かない。
+    bool audioAttached = false;
+    if (!m_audioDevicePath.empty()) {
+        m_audioTap = std::make_unique<AudioGraphTap>(
+            m_audioDevicePath, m_audioTargetChannels, m_audioTargetRate);
+        m_audioTap->SetPushCallback(m_audioPush);
+        std::wstring audioError;
+        const HRESULT audioResult = m_audioTap->Attach(m_graph.get(), audioError);
+        if (FAILED(audioResult)) {
+            m_audioError = audioError;
+            m_audioTap.reset();
+            DebugLog(
+                L"録音デバイスを同じグラフに接続できませんでした: %s (0x%08X)。映像だけで続けます。",
+                audioError.c_str(),
+                static_cast<unsigned int>(audioResult));
+        } else {
+            audioAttached = true;
+            m_audioName = m_audioTap->DeviceName();
+            DebugLog(
+                L"録音デバイスを同じグラフに接続しました: %s",
+                m_audioName.empty() ? m_audioDevicePath.c_str() : m_audioName.c_str());
+        }
+    }
+    m_sharedAudio.store(audioAttached);
+
+    // 8) リファレンスクロック
+    //    映像だけなら外す（タイムスタンプ待ち・先読みをゼロにして低遅延にする）。
+    //    ただし音声を同じグラフに同居させたときは外さない。録音デバイス（USB オーディオなど）は
+    //    SetSyncSource(nullptr) でクロックを外すとサンプルの送出を止め、BufferCB に 1 バイトも
+    //    来なくなることがある（別グラフで開いていたときに実機で「受信 0.0 KB」になった原因）。
+    //    音声も映像も NullRenderer 終端で描画待ちが無いので、クロックを残しても遅延は増えない。
+    bool clockRemoved = false;
+    if (!audioAttached) {
+        const HRESULT clockResult = ds::DisableGraphClock(m_graph.get());
+        clockRemoved = SUCCEEDED(clockResult);
+        if (FAILED(clockResult)) {
+            DebugLog(L"リファレンスクロックを外せませんでした (0x%08X)", static_cast<unsigned int>(clockResult));
+        }
+    } else {
+        DebugLog(L"音声を同居させているため、リファレンスクロックは既定（システムクロック）のままにします");
     }
 
     // 9) 再生制御とイベント（デバイスが抜けたことを知るため）
@@ -716,13 +787,14 @@ HRESULT VideoDeviceSource::OpenDevice() {
             static_cast<unsigned long long>(sourceFpsMilli % 1000));
     }
     DebugLog(
-        L"開始: \"%s\" 映像 %dx%d（行 %d バイト / %s）RGB32 / リファレンスクロック %s",
+        L"開始: \"%s\" 映像 %dx%d（行 %d バイト / %s）RGB32 / リファレンスクロック %s / 音声 %s",
         m_sourceName.c_str(),
         width,
         height,
         stride,
         bottomUp ? L"ボトムアップ" : L"トップダウン",
-        SUCCEEDED(clockResult) ? L"なし" : L"あり（外せませんでした）");
+        clockRemoved ? L"なし" : (audioAttached ? L"あり（音声同居のため既定のまま）" : L"あり（外せませんでした）"),
+        audioAttached ? L"同じグラフ" : L"なし");
 
     return S_OK;
 }
@@ -818,6 +890,14 @@ HRESULT VideoDeviceSource::ConnectGrabber(IPin* capturePin) {
 }
 
 void VideoDeviceSource::CloseGraph() {
+    // 同居している録音デバイスのコールバックを先に外す（グラフを止める前）。
+    // これ以降 PushExternalAudio は呼ばれない。
+    if (m_audioTap) {
+        m_audioTap->Detach();
+        m_audioTap.reset();
+    }
+    m_sharedAudio.store(false);
+
     if (m_grabber) {
         m_grabber->SetCallback(nullptr, 1); // これ以上コールバックを呼ばせない
     }
