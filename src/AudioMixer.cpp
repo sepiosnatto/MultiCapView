@@ -131,8 +131,10 @@ public:
         m_count += count;
     }
 
-    // リングの中身を destination に加算する（足りないぶんは 0 のまま）。
-    void MixInto(float* destination, size_t frames, size_t channels) {
+    // リングの中身に gain（ソースごとの音量 0.0 - 1.0）を掛けて destination に加算する
+    // （足りないぶんは 0 のまま）。gain はミックススレッドが毎回読むので、呼び出し側で
+    // 音量を変えても次のバッファからすぐ反映される。
+    void MixInto(float* destination, size_t frames, size_t channels, float gain = 1.0f) {
         if (!destination || frames == 0 || channels == 0) {
             return;
         }
@@ -149,10 +151,10 @@ public:
         }
         const size_t first = (std::min)(take, capacity - m_read);
         for (size_t i = 0; i < first; ++i) {
-            destination[i] += m_data[m_read + i];
+            destination[i] += m_data[m_read + i] * gain;
         }
         for (size_t i = first; i < take; ++i) {
-            destination[i] += m_data[i - first];
+            destination[i] += m_data[i - first] * gain;
         }
         m_read = (m_read + take) % capacity;
         m_count -= take;
@@ -428,6 +430,12 @@ public:
     std::wstring const& Error() const noexcept { return m_error; }
     SampleRing& Ring() noexcept { return m_ring; }
 
+    // ソースごとの音量（0.0 - 1.0）。ミックススレッドが MixInto の gain として読む。
+    void SetVolume(float volume) noexcept {
+        m_volume.store(std::clamp(volume, 0.0f, 1.0f));
+    }
+    float Volume() const noexcept { return m_volume.load(); }
+
 private:
     void ThreadMain() {
         const HRESULT comInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -645,6 +653,7 @@ private:
     std::atomic<bool> m_stop{ false };
     std::atomic<bool> m_running{ false };
     std::atomic<bool> m_ready{ false };
+    std::atomic<float> m_volume{ 1.0f };
     std::mutex m_initMutex;
     std::condition_variable m_initCv;
     std::wstring m_error;
@@ -740,6 +749,12 @@ public:
     bool IsRunning() const noexcept { return m_running.load(); }
     std::wstring const& Error() const noexcept { return m_error; }
     SampleRing& Ring() noexcept { return m_ring; }
+
+    // ソースごとの音量（0.0 - 1.0）。ミックススレッドが MixInto の gain として読む。
+    void SetVolume(float volume) noexcept {
+        m_volume.store(std::clamp(volume, 0.0f, 1.0f));
+    }
+    float Volume() const noexcept { return m_volume.load(); }
 
     // ------------------------------------------------------------------
     // 映像と同じ DirectShow グラフに同居するモード
@@ -2003,6 +2018,7 @@ private:
     std::atomic<bool> m_running{ false };
     std::atomic<bool> m_ready{ false };
     std::atomic<bool> m_closed{ false };
+    std::atomic<float> m_volume{ 1.0f };
     std::atomic<uint64_t> m_bytesReceived{ 0 };
     std::mutex m_initMutex;
     std::condition_variable m_initCv;
@@ -2167,6 +2183,7 @@ struct AudioMixer::Impl {
     struct ExternalSource {
         std::wstring label;
         std::atomic<bool> muted{ true }; // 作った直後はミュート（音は出さない）
+        std::atomic<float> volume{ 1.0f }; // ソースごとの音量（0.0 - 1.0）
         SampleRing ring;
         PcmConversion conversion;
         bool configured = false;       // 変換の設定をしたか（プッシュするスレッドだけが触る）
@@ -2207,6 +2224,8 @@ struct AudioMixer::Impl {
         WORD bitsPerSample,
         bool isFloat);
     void SetExternalSourceMuted(uint64_t id, bool muted);
+    // ソース（WASAPI / 録音デバイス / 同じグラフの受け口）の音量を 0.0 - 1.0 で設定する。
+    void SetSourceVolume(uint64_t id, float volume);
     void RemoveSource(uint64_t id);
     void RemoveAllSources();
     bool IsSourceActive(uint64_t id) const;
@@ -2476,19 +2495,25 @@ void AudioMixer::Impl::MixLoop() {
             std::lock_guard<std::mutex> lock(m_mutex);
             for (auto& entry : m_captures) {
                 if (entry.second) {
-                    entry.second->Ring().MixInto(mix.data(), static_cast<size_t>(available), channels);
+                    entry.second->Ring().MixInto(
+                        mix.data(), static_cast<size_t>(available), channels, entry.second->Volume());
                 }
             }
             // 録音デバイス（キャプチャボードの音声など）も同じミックスに加算する。
             for (auto& entry : m_inputCaptures) {
                 if (entry.second) {
-                    entry.second->Ring().MixInto(mix.data(), static_cast<size_t>(available), channels);
+                    entry.second->Ring().MixInto(
+                        mix.data(), static_cast<size_t>(available), channels, entry.second->Volume());
                 }
             }
             // 映像と同じグラフの録音デバイス（AudioGraphTap → PushExternalAudio）
             for (auto& entry : m_externalSources) {
                 if (entry.second) {
-                    entry.second->ring.MixInto(mix.data(), static_cast<size_t>(available), channels);
+                    entry.second->ring.MixInto(
+                        mix.data(),
+                        static_cast<size_t>(available),
+                        channels,
+                        entry.second->volume.load());
                 }
             }
         }
@@ -2759,6 +2784,37 @@ void AudioMixer::Impl::SetExternalSourceMuted(uint64_t id, bool muted) {
     }
 }
 
+void AudioMixer::Impl::SetSourceVolume(uint64_t id, float volume) {
+    const float clamped = std::clamp(volume, 0.0f, 1.0f);
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto refIt = m_idToRef.find(id);
+    if (refIt == m_idToRef.end()) {
+        return;
+    }
+    const SourceRef& ref = refIt->second;
+    if (ref.isExternal) {
+        auto it = m_externalSources.find(id);
+        if (it != m_externalSources.end() && it->second) {
+            it->second->volume.store(clamped);
+        }
+        return;
+    }
+    if (ref.isInput) {
+        // 同じ録音デバイスを複数のソースで使っているときはキャプチャを共有しているので、
+        // 音量もその 1 本ぶん（同じデバイスを使うソース同士で同じ音量）になる。
+        auto it = m_inputCaptures.find(ref.endpointId);
+        if (it != m_inputCaptures.end() && it->second) {
+            it->second->SetVolume(clamped);
+        }
+        return;
+    }
+    // ウィンドウ（プロセス）の音声。同じプロセスのウィンドウはキャプチャを共有する。
+    auto it = m_captures.find(ref.processId);
+    if (it != m_captures.end() && it->second) {
+        it->second->SetVolume(clamped);
+    }
+}
+
 void AudioMixer::Impl::RemoveSource(uint64_t id) {
     std::shared_ptr<ProcessCapture> stoppedProcess;
     std::shared_ptr<InputCapture> stoppedInput;
@@ -2942,6 +2998,12 @@ bool AudioMixer::PushExternalAudio(
 void AudioMixer::SetExternalSourceMuted(uint64_t id, bool muted) {
     if (m_impl) {
         m_impl->SetExternalSourceMuted(id, muted);
+    }
+}
+
+void AudioMixer::SetSourceVolume(uint64_t id, float volume) {
+    if (m_impl) {
+        m_impl->SetSourceVolume(id, volume);
     }
 }
 

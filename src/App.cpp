@@ -4,6 +4,7 @@
 #include "VideoDeviceSource.h"
 #include "WindowPicker.h"
 
+#include <commctrl.h> // TRACKBAR_CLASSW（音量スライダー）
 #include <windowsx.h>
 
 namespace mcv {
@@ -11,6 +12,7 @@ namespace mcv {
 namespace {
 
 constexpr wchar_t kWindowClassName[] = L"MultiCapViewMainWindow";
+constexpr wchar_t kVolumeWindowClassName[] = L"MultiCapViewVolumeWindow";
 constexpr UINT kCommandAddSource = 1001;
 constexpr UINT kCommandClearSources = 1002;
 constexpr UINT kCommandExit = 1003;
@@ -22,6 +24,11 @@ constexpr UINT kCommandResetCrop = 1102;
 constexpr UINT kCommandBringToFront = 1103;
 constexpr UINT kCommandSendToBack = 1104;
 constexpr UINT kCommandRemoveSource = 1105;
+constexpr UINT kCommandSourceVolume = 1106; // ソースの右クリックメニュー「ボリューム...」
+// 音量スライダーの窓の中のコントロール
+constexpr int kVolumeTrackbarId = 1200;
+constexpr int kVolumeValueLabelId = 1201;
+constexpr int kVolumeCloseButtonId = 1202;
 // ソースの右クリックメニュー: 音声入力デバイス（録音デバイス）の選択。
 // kCommandAudioDeviceNone が「なし（ミュート）」、それ以降が 1 台ずつの録音デバイス。
 constexpr UINT kCommandAudioDeviceNone = 1400;
@@ -231,6 +238,12 @@ App::~App() {
 bool App::Initialize(HINSTANCE instance, int showCommand) {
     m_instance = instance;
 
+    // 音量スライダー（TRACKBAR_CLASSW）を使うので、コモンコントロールを初期化する。
+    INITCOMMONCONTROLSEX commonControls{};
+    commonControls.dwSize = sizeof(commonControls);
+    commonControls.dwICC = ICC_BAR_CLASSES;
+    InitCommonControlsEx(&commonControls);
+
     WNDCLASSEXW windowClass{};
     windowClass.cbSize = sizeof(windowClass);
     windowClass.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
@@ -245,6 +258,23 @@ bool App::Initialize(HINSTANCE instance, int showCommand) {
     if (!RegisterClassExW(&windowClass) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
         return false;
     }
+
+    // 音量スライダーの小さなポップアップウィンドウ（背景はダイアログ色で普通に描く）
+    WNDCLASSEXW volumeClass{};
+    volumeClass.cbSize = sizeof(volumeClass);
+    volumeClass.style = CS_HREDRAW | CS_VREDRAW;
+    volumeClass.lpfnWndProc = &App::StaticVolumeWndProc;
+    volumeClass.hInstance = instance;
+    volumeClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    volumeClass.hbrBackground = GetSysColorBrush(COLOR_BTNFACE);
+    volumeClass.lpszClassName = kVolumeWindowClassName;
+    volumeClass.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    volumeClass.hIconSm = LoadIconW(nullptr, IDI_APPLICATION);
+
+    if (!RegisterClassExW(&volumeClass) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        return false;
+    }
+
     return CreateMainWindow(instance, showCommand);
 }
 
@@ -505,6 +535,7 @@ void App::OnPaint() {
 void App::OnDestroy() {
     m_running = false;
     ResetDrag();
+    CloseSourceVolumeWindow();
     m_audio.Stop();
     m_sources.clear();
     m_rtDevice = nullptr;
@@ -638,6 +669,7 @@ void App::PruneClosedSources() {
             }
         }
         if (dead) {
+            CloseSourceVolumeWindow();
             StopSourceAudio(m_sources[i], true);
             m_sources.erase(m_sources.begin() + static_cast<std::ptrdiff_t>(i));
             AdjustSelectionAfterRemoval(i);
@@ -808,6 +840,7 @@ void App::AddCaptureDevice() {
 }
 
 void App::ClearSources() {
+    CloseSourceVolumeWindow();
     m_sources.clear();
     m_audio.RemoveAllSources();
     m_selectedIndex = -1;
@@ -820,6 +853,8 @@ void App::RemoveSource(size_t index) {
     if (index >= m_sources.size()) {
         return;
     }
+    // ソースが減ると添え字がずれるので、音量窓は先に閉じる。
+    CloseSourceVolumeWindow();
     StopSourceAudio(m_sources[index], true);
     m_sources.erase(m_sources.begin() + static_cast<std::ptrdiff_t>(index));
     AdjustSelectionAfterRemoval(index);
@@ -1366,6 +1401,10 @@ void App::ShowSourceContextMenu(int index, POINT const& point) {
         }
     }
 
+    // ソースごとの音量。音声を出している間はスライダーを動かすとその場で音量が変わる。
+    // （音声を止めている間は値を覚えておき、次に ON にしたときに使う）
+    AppendMenuW(menu, MF_STRING, kCommandSourceVolume, L"ボリューム...");
+
     AppendMenuW(
         menu,
         MF_STRING | (item.HasCrop() ? 0u : static_cast<UINT>(MF_GRAYED)),
@@ -1448,6 +1487,9 @@ void App::HandleSourceCommand(int index, UINT commandId) {
     case kCommandToggleAudio:
         ToggleSourceAudio(index);
         break;
+    case kCommandSourceVolume:
+        ShowSourceVolumeWindow(index);
+        break;
     case kCommandResetCrop:
         ResetSourceCrop(index);
         break;
@@ -1501,6 +1543,7 @@ void App::StartSourceAudio(int index) {
         }
         item.audioEnabled = true;
         item.audioId = id;
+        m_audio.SetSourceVolume(id, item.audioVolume);
         UpdateTitle();
         return;
     }
@@ -1523,6 +1566,7 @@ void App::StartSourceAudio(int index) {
     if (dynamic_cast<VideoDeviceSource*>(item.capture.get()) != nullptr) {
         // すでに同じグラフに入っている: ミュートを外すだけで済む（映像は途切れない）。
         if (item.audioSharedGraph && item.audioId != 0) {
+            m_audio.SetSourceVolume(item.audioId, item.audioVolume);
             m_audio.SetExternalSourceMuted(item.audioId, false);
             item.audioEnabled = true;
             UpdateTitle();
@@ -1532,6 +1576,7 @@ void App::StartSourceAudio(int index) {
         // まだ映像だけで開いている: 音声を同居させて開き直す（映像が一瞬途切れる）。
         std::wstring error;
         if (RestartVideoDevice(item, item.audioDeviceId, error)) {
+            m_audio.SetSourceVolume(item.audioId, item.audioVolume);
             m_audio.SetExternalSourceMuted(item.audioId, false);
             item.audioEnabled = true;
             UpdateTitle();
@@ -1545,6 +1590,7 @@ void App::StartSourceAudio(int index) {
             item.audioEnabled = true;
             item.audioId = fallbackId;
             item.audioSharedGraph = false;
+            m_audio.SetSourceVolume(fallbackId, item.audioVolume);
             UpdateTitle();
             return;
         }
@@ -1566,6 +1612,7 @@ void App::StartSourceAudio(int index) {
     item.audioEnabled = true;
     item.audioId = id;
     item.audioSharedGraph = false;
+    m_audio.SetSourceVolume(id, item.audioVolume);
     UpdateTitle();
 }
 
@@ -1607,6 +1654,7 @@ void App::SetSourceAudioDevice(int index, std::wstring deviceId, std::wstring de
                 item.audioId = fallbackId;
                 item.audioSharedGraph = false;
                 item.audioEnabled = wasEnabled;
+                m_audio.SetSourceVolume(fallbackId, item.audioVolume);
                 if (!wasEnabled) {
                     m_audio.RemoveSource(fallbackId);
                     item.audioId = 0;
@@ -1734,6 +1782,8 @@ bool App::RestartVideoDevice(SourceItem& item, std::wstring const& audioDeviceId
         item.capture = std::move(replacement);
         item.audioId = externalId;
         item.audioSharedGraph = true;
+        // 音量は開き直しても引き継ぐ（新しい受け口に同じ値を入れる）。
+        m_audio.SetSourceVolume(externalId, item.audioVolume);
         return true;
     }
 
@@ -1773,6 +1823,381 @@ int App::CountAudioSources() const {
         }
     }
     return count;
+}
+
+// ---------------------------------------------------------------------------
+// ソースごとの音量（右クリックメニュー「ボリューム...」）
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// 音量窓の中のコントロール（トラックバー・閉じるボタン）で Esc を押したら窓を閉じる。
+// コントロールは押されたキーを親へ回してくれないので、WndProc を差し替えて親へ WM_CLOSE を送る。
+constexpr size_t kMaxVolumeChildSubclasses = 8;
+
+struct VolumeChildSubclass {
+    HWND hwnd = nullptr;
+    WNDPROC previous = nullptr;
+};
+
+VolumeChildSubclass g_volumeChildSubclasses[kMaxVolumeChildSubclasses];
+
+WNDPROC PreviousVolumeChildProc(HWND hwnd) {
+    for (VolumeChildSubclass const& entry : g_volumeChildSubclasses) {
+        if (entry.hwnd == hwnd) {
+            return entry.previous;
+        }
+    }
+    return nullptr;
+}
+
+void RememberVolumeChildProc(HWND hwnd, WNDPROC previous) {
+    for (VolumeChildSubclass& entry : g_volumeChildSubclasses) {
+        if (entry.hwnd == nullptr || entry.hwnd == hwnd) {
+            entry.hwnd = hwnd;
+            entry.previous = previous;
+            return;
+        }
+    }
+}
+
+void ForgetVolumeChildProc(HWND hwnd) {
+    for (VolumeChildSubclass& entry : g_volumeChildSubclasses) {
+        if (entry.hwnd == hwnd) {
+            entry.hwnd = nullptr;
+            entry.previous = nullptr;
+            return;
+        }
+    }
+}
+
+LRESULT CALLBACK VolumeChildKeyProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    WNDPROC previous = PreviousVolumeChildProc(hwnd);
+    if (message == WM_KEYDOWN && wParam == VK_ESCAPE) {
+        const HWND parent = GetParent(hwnd);
+        if (parent) {
+            PostMessageW(parent, WM_CLOSE, 0, 0);
+        }
+        return 0;
+    }
+    if (message == WM_NCDESTROY) {
+        ForgetVolumeChildProc(hwnd);
+    }
+    if (previous) {
+        return CallWindowProcW(previous, hwnd, message, wParam, lParam);
+    }
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+void CloseVolumeWindowOnEscape(HWND child) {
+    if (!child) {
+        return;
+    }
+    WNDPROC previous = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
+        child, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&VolumeChildKeyProc)));
+    if (previous) {
+        RememberVolumeChildProc(child, previous);
+    }
+}
+
+} // namespace
+
+void App::ShowSourceVolumeWindow(int index) {
+    if (index < 0 || static_cast<size_t>(index) >= m_sources.size()) {
+        return;
+    }
+
+    // 既に開いている音量窓があれば閉じてから、このソースの窓を開き直す（二重に開かない）。
+    CloseSourceVolumeWindow();
+
+    SourceItem& item = m_sources[static_cast<size_t>(index)];
+    m_selectedIndex = index;
+
+    const int dpi = static_cast<int>(GetDpiForWindow(m_hwnd));
+    const float scale = (dpi > 0 ? static_cast<float>(dpi) : 96.0f) / 96.0f;
+    const int clientWidth = static_cast<int>(280.0f * scale);
+    const int clientHeight = static_cast<int>(104.0f * scale);
+
+    const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    const DWORD exStyle = WS_EX_TOOLWINDOW;
+
+    RECT rect{ 0, 0, clientWidth, clientHeight };
+    if (dpi > 0) {
+        AdjustWindowRectExForDpi(&rect, style, FALSE, exStyle, static_cast<UINT>(dpi));
+    } else {
+        AdjustWindowRectEx(&rect, style, FALSE, exStyle);
+    }
+
+    // マウスのすぐ横に出す（画面の外にはみ出さないように作業領域内に収める）。
+    POINT anchor{};
+    GetCursorPos(&anchor);
+    int x = anchor.x + static_cast<int>(12.0f * scale);
+    int y = anchor.y + static_cast<int>(12.0f * scale);
+
+    MONITORINFO monitor{};
+    monitor.cbSize = sizeof(monitor);
+    if (GetMonitorInfoW(MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST), &monitor)) {
+        const int width = rect.right - rect.left;
+        const int height = rect.bottom - rect.top;
+        const int workLeft = static_cast<int>(monitor.rcWork.left);
+        const int workTop = static_cast<int>(monitor.rcWork.top);
+        const int workRight = static_cast<int>(monitor.rcWork.right);
+        const int workBottom = static_cast<int>(monitor.rcWork.bottom);
+        const int maxX = (std::max)(workLeft, workRight - width);
+        const int maxY = (std::max)(workTop, workBottom - height);
+        x = std::clamp(x, workLeft, maxX);
+        y = std::clamp(y, workTop, maxY);
+    }
+
+    std::wstring title = L"ボリューム";
+    if (item.capture && !item.capture->Title().empty()) {
+        title += L" - ";
+        title += TruncateMenuText(item.capture->Title(), 48);
+    }
+
+    m_volumeWindow.sourceIndex = index;
+    const HWND hwnd = CreateWindowExW(
+        exStyle,
+        kVolumeWindowClassName,
+        title.c_str(),
+        style,
+        x,
+        y,
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+        m_hwnd,
+        nullptr,
+        m_instance,
+        this);
+    if (!hwnd) {
+        m_volumeWindow = VolumeWindow{};
+        return;
+    }
+
+    ShowWindow(hwnd, SW_SHOW);
+    SetForegroundWindow(hwnd);
+    // すぐ矢印キーで微調整できるように、スライダーにフォーカスを置く。
+    if (m_volumeWindow.trackbar) {
+        SetFocus(m_volumeWindow.trackbar);
+    }
+}
+
+void App::CloseSourceVolumeWindow() {
+    if (m_volumeWindow.hwnd) {
+        DestroyWindow(m_volumeWindow.hwnd);
+    }
+    m_volumeWindow = VolumeWindow{};
+}
+
+// スライダーの位置を、そのソースの音量（と鳴っている音）へすぐ反映する。
+void App::ApplyVolumeFromTrackbar() {
+    if (!m_volumeWindow.hwnd || !m_volumeWindow.trackbar) {
+        return;
+    }
+    const int index = m_volumeWindow.sourceIndex;
+    if (index < 0 || static_cast<size_t>(index) >= m_sources.size()) {
+        // ソースが消えていたら窓も閉じる（スライダーの通知処理中なので、閉じるのは後回し）。
+        PostMessageW(m_volumeWindow.hwnd, WM_CLOSE, 0, 0);
+        return;
+    }
+
+    SourceItem& item = m_sources[static_cast<size_t>(index)];
+    const int percent = std::clamp(
+        static_cast<int>(SendMessageW(m_volumeWindow.trackbar, TBM_GETPOS, 0, 0)), 0, 100);
+    item.audioVolume = static_cast<float>(percent) / 100.0f;
+    if (item.audioId != 0) {
+        // ミックススレッドが次のバッファから新しい音量で加算する（鳴らしながら変わる）。
+        m_audio.SetSourceVolume(item.audioId, item.audioVolume);
+    }
+    if (m_volumeWindow.valueLabel) {
+        SetWindowTextW(m_volumeWindow.valueLabel, (std::to_wstring(percent) + L"%").c_str());
+    }
+}
+
+void App::LayoutVolumeWindow(int clientWidth, int clientHeight) {
+    if (clientWidth <= 0 || clientHeight <= 0) {
+        return;
+    }
+    const float scale = static_cast<float>(clientWidth) / 280.0f;
+    const int margin = static_cast<int>(14.0f * scale);
+    const int labelHeight = static_cast<int>(20.0f * scale);
+    const int trackTop = static_cast<int>(30.0f * scale);
+    const int trackHeight = static_cast<int>(34.0f * scale);
+    const int buttonWidth = static_cast<int>(88.0f * scale);
+    const int buttonHeight = static_cast<int>(26.0f * scale);
+
+    if (m_volumeWindow.valueLabel) {
+        MoveWindow(
+            m_volumeWindow.valueLabel,
+            margin,
+            static_cast<int>(8.0f * scale),
+            clientWidth - margin * 2,
+            labelHeight,
+            TRUE);
+    }
+    if (m_volumeWindow.trackbar) {
+        MoveWindow(
+            m_volumeWindow.trackbar,
+            margin,
+            trackTop,
+            clientWidth - margin * 2,
+            trackHeight,
+            TRUE);
+    }
+    if (m_volumeWindow.closeButton) {
+        MoveWindow(
+            m_volumeWindow.closeButton,
+            clientWidth - margin - buttonWidth,
+            clientHeight - margin - buttonHeight,
+            buttonWidth,
+            buttonHeight,
+            TRUE);
+    }
+}
+
+LRESULT CALLBACK App::StaticVolumeWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    App* self = nullptr;
+    if (message == WM_NCCREATE) {
+        auto* createStruct = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        self = static_cast<App*>(createStruct->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        if (self) {
+            self->m_volumeWindow.hwnd = hwnd;
+        }
+    } else {
+        self = reinterpret_cast<App*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+    if (!self) {
+        return DefWindowProcW(hwnd, message, wParam, lParam);
+    }
+    return self->VolumeWndProc(hwnd, message, wParam, lParam);
+}
+
+LRESULT App::VolumeWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+    case WM_CREATE: {
+        const int dpi = static_cast<int>(GetDpiForWindow(hwnd));
+        const float scale = (dpi > 0 ? static_cast<float>(dpi) : 96.0f) / 96.0f;
+
+        m_volumeWindow.trackbar = CreateWindowExW(
+            0,
+            TRACKBAR_CLASSW,
+            L"",
+            WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
+            0,
+            0,
+            static_cast<int>(240.0f * scale),
+            static_cast<int>(34.0f * scale),
+            hwnd,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kVolumeTrackbarId)),
+            m_instance,
+            nullptr);
+
+        m_volumeWindow.valueLabel = CreateWindowExW(
+            0,
+            L"STATIC",
+            L"100%",
+            WS_CHILD | WS_VISIBLE | SS_RIGHT | SS_SINGLELINE,
+            0,
+            0,
+            static_cast<int>(240.0f * scale),
+            static_cast<int>(20.0f * scale),
+            hwnd,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kVolumeValueLabelId)),
+            m_instance,
+            nullptr);
+
+        m_volumeWindow.closeButton = CreateWindowExW(
+            0,
+            L"BUTTON",
+            L"閉じる",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+            0,
+            0,
+            static_cast<int>(88.0f * scale),
+            static_cast<int>(26.0f * scale),
+            hwnd,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kVolumeCloseButtonId)),
+            m_instance,
+            nullptr);
+
+        // このソースの今の音量をスライダーに合わせる。
+        int percent = 100;
+        const int index = m_volumeWindow.sourceIndex;
+        if (index >= 0 && static_cast<size_t>(index) < m_sources.size()) {
+            percent = static_cast<int>(std::lround(m_sources[static_cast<size_t>(index)].audioVolume * 100.0f));
+        }
+        percent = std::clamp(percent, 0, 100);
+
+        if (m_volumeWindow.trackbar) {
+            SendMessageW(m_volumeWindow.trackbar, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
+            SendMessageW(m_volumeWindow.trackbar, TBM_SETPAGESIZE, 0, 10);
+            SendMessageW(m_volumeWindow.trackbar, TBM_SETLINESIZE, 0, 1);
+            SendMessageW(m_volumeWindow.trackbar, TBM_SETPOS, TRUE, percent);
+            CloseVolumeWindowOnEscape(m_volumeWindow.trackbar);
+        }
+        if (m_volumeWindow.valueLabel) {
+            SendMessageW(
+                m_volumeWindow.valueLabel,
+                WM_SETFONT,
+                reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)),
+                TRUE);
+            SetWindowTextW(m_volumeWindow.valueLabel, (std::to_wstring(percent) + L"%").c_str());
+        }
+        if (m_volumeWindow.closeButton) {
+            SendMessageW(
+                m_volumeWindow.closeButton,
+                WM_SETFONT,
+                reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)),
+                TRUE);
+            CloseVolumeWindowOnEscape(m_volumeWindow.closeButton);
+        }
+
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        LayoutVolumeWindow(client.right - client.left, client.bottom - client.top);
+        return 0;
+    }
+
+    case WM_SIZE:
+        LayoutVolumeWindow(LOWORD(lParam), HIWORD(lParam));
+        return 0;
+
+    case WM_HSCROLL:
+        // つまみを動かしている途中（TB_THUMBTRACK）も含めて、動くたびに音量を反映する。
+        ApplyVolumeFromTrackbar();
+        return 0;
+
+    case WM_CTLCOLORSTATIC:
+        // % 表示のラベルを窓の背景（ダイアログ色）に溶け込ませる。
+        SetBkMode(reinterpret_cast<HDC>(wParam), TRANSPARENT);
+        return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_BTNFACE));
+
+    case WM_COMMAND:
+        if (LOWORD(wParam) == kVolumeCloseButtonId || LOWORD(wParam) == IDCANCEL) {
+            DestroyWindow(hwnd);
+        }
+        return 0;
+
+    case WM_KEYDOWN:
+        if (wParam == VK_ESCAPE) {
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        break;
+
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+
+    case WM_DESTROY:
+        m_volumeWindow = VolumeWindow{};
+        return 0;
+
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, message, wParam, lParam);
 }
 
 void App::ResetSourceCrop(int index) {

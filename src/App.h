@@ -55,6 +55,9 @@ private:
         // true のとき audioId は AudioMixer の外部ソース（映像グラフのタップが PCM を流し込む）。
         // 音声 ON / OFF はミュートの切り替えだけで済み、グラフを組み直さない。
         bool audioSharedGraph = false;
+        // ソースごとの音量（0.0 - 1.0）。右クリックメニューの「ボリューム...」で変える。
+        // 音声を ON にし直すたびにこの値を AudioMixer へ入れ直す。
+        float audioVolume = 1.0f;
 
         float CropWidth() const noexcept { return cropRight - cropLeft; }
         float CropHeight() const noexcept { return cropBottom - cropTop; }
@@ -100,6 +103,22 @@ private:
     void ToggleSourceAudio(int index);
     void StartSourceAudio(int index);
     void SetSourceAudioDevice(int index, std::wstring deviceId, std::wstring deviceName);
+
+    // ソースごとの音量（右クリックメニュー「ボリューム...」）
+    // 小さなスライダーの窓を 1 つだけ開き、スライダーを動かすたびに AudioMixer へ反映する。
+    struct VolumeWindow {
+        HWND hwnd = nullptr;
+        HWND trackbar = nullptr;
+        HWND valueLabel = nullptr;
+        HWND closeButton = nullptr;
+        int sourceIndex = -1; // m_sources の添え字（ソースが変わったら閉じる）
+    };
+    void ShowSourceVolumeWindow(int index);
+    void CloseSourceVolumeWindow();
+    void ApplyVolumeFromTrackbar();
+    void LayoutVolumeWindow(int clientWidth, int clientHeight);
+    static LRESULT CALLBACK StaticVolumeWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
+    LRESULT VolumeWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
     // releaseSharedAudio … ソースを消すときに true（同居している受け口も AudioMixer から外す）。
     //                      false なら映像のグラフはそのままで、音声の出力だけ止める。
     void StopSourceAudio(SourceItem& item, bool releaseSharedAudio = false);
@@ -159,6 +178,9 @@ private:
 
     // メニューバーの「表示 → スケーリング品質」（チェックマークの更新に使う）
     HMENU m_scaleMenu = nullptr;
+
+    // ソースの音量スライダーの窓（開いていなければ hwnd が nullptr）
+    VolumeWindow m_volumeWindow;
 };
 
 } // namespace mcv

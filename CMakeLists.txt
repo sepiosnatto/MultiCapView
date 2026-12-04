@@ -48,6 +48,7 @@ target_link_libraries(MultiCapView PRIVATE
     avrt
     strmiids    # DirectShow の GUID（CLSID_FilterGraph / MEDIATYPE_Video / PIN_CATEGORY_* など）
     quartz      # DirectShow のエラー文字列・共通フィルタ
+    comctl32    # 音量スライダー（TRACKBAR_CLASSW）と InitCommonControlsEx
     user32
     gdi32
     ole32

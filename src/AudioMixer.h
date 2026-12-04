@@ -70,6 +70,12 @@ public:
     // 外部ソースのミュートを切り替える（グラフを組み直さずに音声 ON / OFF できる）。
     void SetExternalSourceMuted(uint64_t id, bool muted);
 
+    // ソースごとの音量を 0.0（無音）- 1.0（元の音量）で設定する。
+    // AddSource / AddInputSource / CreateExternalSource が返した ID のどれにも使える。
+    // ミックススレッドが次の出力バッファからすぐ反映するので、鳴らしながら調整できる。
+    // 同じプロセス・同じ録音デバイスを共有している複数のソースは、その 1 本ぶんの音量になる。
+    void SetSourceVolume(uint64_t id, float volume);
+
     // ミックス出力の形式（チャンネル数・サンプリング周波数）。
     // 録音デバイス側の音声形式を選ぶときの目安に使う。
     void OutputFormat(WORD& channels, DWORD& sampleRate) const;
