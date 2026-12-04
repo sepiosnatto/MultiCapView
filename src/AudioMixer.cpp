@@ -1255,7 +1255,7 @@ public:
         if (object == nullptr) {
             return E_POINTER;
         }
-        if (IsEqualGUID(riid, __uuidof(IUnknown)) || IsEqualGUID(riid, IID_ISampleGrabberCB)) {
+        if (IsEqualGUID(riid, ds::kIidUnknown) || IsEqualGUID(riid, IID_ISampleGrabberCB)) {
             *object = static_cast<ISampleGrabberCB*>(this);
             AddRef();
             return S_OK;

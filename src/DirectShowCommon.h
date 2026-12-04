@@ -18,6 +18,9 @@
 // dshow.h が strmif.h（COM インターフェース）・uuids.h（GUID）・evcode.h（イベント）・
 // errors.h（VFW_E_*）をまとめて読み込む。GUID の実体は strmiids.lib が持つ。
 #include <dshow.h>
+// 念のため明示しておく（dshow.h からも入る）。
+#include <errors.h> // VFW_E_ALREADY_CONNECTED / VFW_E_INVALIDMEDIATYPE
+#include <evcode.h> // EC_DEVICE_LOST / EC_ERRORABORT
 
 #include <string>
 #include <vector>
@@ -57,6 +60,11 @@ public:
 };
 
 namespace mcv::ds {
+
+// IID_IUnknown（{00000000-0000-0000-C000-000000000046}）。
+// QueryInterface の比較に __uuidof(IUnknown) を使わずに済むよう、値を持っておく。
+inline constexpr GUID kIidUnknown = {
+    0x00000000, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
 
 // 「Color Space Converter」フィルタ（YUY2 / NV12 / RGB24 など → RGB32）。
 // quartz.dll が提供する。CLSID は uuids.h に無いので、値を持っておく。
