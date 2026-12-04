@@ -662,6 +662,7 @@ void Renderer::DrawTexture(ID3D11ShaderResourceView* srv, RectF const& dest, Rec
 
     ID3D11Buffer* rectCB = m_rectCB.get();
     m_context->VSSetConstantBuffers(0, 1, &rectCB);
+    m_context->PSSetConstantBuffers(0, 1, &rectCB);
 
     ID3D11ShaderResourceView* resources[1] = { srv };
     m_context->PSSetShaderResources(0, 1, resources);
