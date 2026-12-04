@@ -17,6 +17,7 @@
 
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d11_4.h> // ID3D11Multithread（Windows.Graphics.Capture のフリースレッド利用に必要）
 #include <dxgi1_2.h>
 #include <d3dcompiler.h>
 #include <dwmapi.h>

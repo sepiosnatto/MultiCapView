@@ -1,27 +1,72 @@
 // MultiCapView (MCV) - 1 つのウィンドウのキャプチャ実装
 #include "CaptureSource.h"
 
+#include <cstdarg>
+#include <cstdio>
+
 using namespace winrt;
 
 namespace mcv {
 
 namespace {
 
+// VS の「出力」ウィンドウにだけ出る簡易ログ。通常の表示は邪魔しない。
+void DebugLog(wchar_t const* format, ...) {
+    wchar_t buffer[512]{};
+    va_list args;
+    va_start(args, format);
+    _vsnwprintf_s(buffer, _countof(buffer), _TRUNCATE, format, args);
+    va_end(args);
+
+    ::OutputDebugStringW(L"[MCV] ");
+    ::OutputDebugStringW(buffer);
+    ::OutputDebugStringW(L"\n");
+}
+
+std::wstring DescribeError(winrt::hresult_error const& error) {
+    wchar_t code[16]{};
+    swprintf_s(code, L"0x%08X", static_cast<unsigned int>(error.code().value));
+    std::wstring text = error.message().c_str();
+    text += L" (";
+    text += code;
+    text += L")";
+    return text;
+}
+
 // IDirect3DSurface（WinRT）から ID3D11Texture2D（D3D11）を取り出す。
+// IDirect3DDxgiInterfaceAccess は WinRT のサーフェスが実装している COM インターフェースで、
+// IDirect3DSurface からは QueryInterface でそのまま取得できる（try_as が QueryInterface を行う）。
+// 失敗しても例外にはせず nullptr を返し、呼び出し側でログに出す。
 com_ptr<ID3D11Texture2D> GetTextureFromSurface(wgdd::IDirect3DSurface const& surface) {
     com_ptr<ID3D11Texture2D> texture;
     if (!surface) {
         return texture;
     }
+
     auto access = surface.try_as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
     if (!access) {
         return texture;
     }
+
     if (FAILED(access->GetInterface(__uuidof(ID3D11Texture2D), texture.put_void()))) {
         texture = nullptr;
     }
     return texture;
 }
+
+// FrameArrived コールバックの実行中フラグを RAII で管理する
+struct CallbackGuard {
+    std::atomic<int>& counter;
+
+    explicit CallbackGuard(std::atomic<int>& value) noexcept : counter(value) {
+        counter.fetch_add(1, std::memory_order_acq_rel);
+    }
+    ~CallbackGuard() {
+        counter.fetch_sub(1, std::memory_order_acq_rel);
+    }
+    CallbackGuard(CallbackGuard const&) = delete;
+    CallbackGuard& operator=(CallbackGuard const&) = delete;
+};
 
 } // namespace
 
@@ -43,6 +88,9 @@ void CaptureSource::Start(wgdd::IDirect3DDevice const& rtDevice, ID3D11Device* d
     m_title = std::move(title);
     m_closed.store(false);
     m_stopped.store(false);
+    m_recreateRequested.store(false);
+    m_recreateAttempts = 0;
+    m_nextRecreateAttemptTick = 0;
 
     // HWND から GraphicsCaptureItem を作る（Win32 用の interop）。
     auto interop = get_activation_factory<wgc::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
@@ -55,8 +103,8 @@ void CaptureSource::Start(wgdd::IDirect3DDevice const& rtDevice, ID3D11Device* d
     if (itemSize.Width <= 0 || itemSize.Height <= 0) {
         throw hresult_error(E_INVALIDARG, L"対象ウィンドウのサイズが 0 です。");
     }
-    m_poolWidth = itemSize.Width;
-    m_poolHeight = itemSize.Height;
+    m_poolWidth.store(itemSize.Width);
+    m_poolHeight.store(itemSize.Height);
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_aspect = static_cast<float>(itemSize.Width) / static_cast<float>(itemSize.Height);
@@ -94,6 +142,8 @@ void CaptureSource::Start(wgdd::IDirect3DDevice const& rtDevice, ID3D11Device* d
         });
     m_handlerRegistered = true;
 
+    DebugLog(L"Start: title=\"%s\" pool=%dx%d", m_title.c_str(), itemSize.Width, itemSize.Height);
+
     m_session.StartCapture();
 }
 
@@ -110,18 +160,21 @@ void CaptureSource::Stop() {
         }
         m_handlerRegistered = false;
     }
-    if (m_framePool) {
-        try {
-            m_framePool.Close();
-        } catch (...) {
-        }
-    }
     if (m_session) {
         try {
             m_session.Close();
         } catch (...) {
         }
     }
+    if (m_framePool) {
+        try {
+            m_framePool.Close();
+        } catch (...) {
+        }
+    }
+
+    // 実行中のコールバックが終わるのを待つ（終わってからメンバを破棄する）
+    WaitForCallbackIdle();
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -131,7 +184,13 @@ void CaptureSource::Stop() {
         m_texFormat = DXGI_FORMAT_UNKNOWN;
         m_texWidth = 0;
         m_texHeight = 0;
+        m_pendingContentWidth = 0;
+        m_pendingContentHeight = 0;
     }
+
+    m_recreateRequested.store(false);
+    m_recreateAttempts = 0;
+    m_nextRecreateAttemptTick = 0;
 
     m_session = nullptr;
     m_framePool = nullptr;
@@ -158,7 +217,30 @@ void CaptureSource::ClosePendingFrameLocked() {
     }
 }
 
+void CaptureSource::WaitForCallbackIdle() {
+    // 長く待ってもアプリを止めるだけなので、最大 200ms で諦める。
+    for (int i = 0; i < 100 && m_callbacksActive.load(std::memory_order_acquire) > 0; ++i) {
+        Sleep(2);
+    }
+}
+
 void CaptureSource::OnFrameArrived(wgc::Direct3D11CaptureFramePool const& pool, winrt::Windows::Foundation::IInspectable const&) {
+    CallbackGuard guard(m_callbacksActive);
+
+    // WinRT のイベントハンドラーから例外が外へ出るとプロセスごと落ちるので、ここで必ず受け止める。
+    try {
+        ProcessFrame(pool);
+    } catch (hresult_error const& error) {
+        const uint64_t failures = m_textureFailures.fetch_add(1) + 1;
+        if (failures <= 3 || (failures % 120) == 0) {
+            DebugLog(L"FrameArrived で例外: %s", DescribeError(error).c_str());
+        }
+    } catch (...) {
+        DebugLog(L"FrameArrived で不明な例外");
+    }
+}
+
+void CaptureSource::ProcessFrame(wgc::Direct3D11CaptureFramePool const& pool) {
     if (m_stopped.load()) {
         return;
     }
@@ -167,10 +249,15 @@ void CaptureSource::OnFrameArrived(wgc::Direct3D11CaptureFramePool const& pool, 
         return;
     }
 
+    const uint64_t arrived = m_framesArrived.fetch_add(1) + 1;
+
     wgc::Direct3D11CaptureFrame frame{ nullptr };
     try {
         frame = pool.TryGetNextFrame();
-    } catch (...) {
+    } catch (hresult_error const& error) {
+        if (arrived <= 3 || (arrived % 300) == 0) {
+            DebugLog(L"TryGetNextFrame 失敗: %s", DescribeError(error).c_str());
+        }
         return;
     }
     if (!frame) {
@@ -186,33 +273,23 @@ void CaptureSource::OnFrameArrived(wgc::Direct3D11CaptureFramePool const& pool, 
         return;
     }
 
-    // フレームプールのサーフェスはプール作成時のサイズ固定なので、
-    // ウィンドウがリサイズされたらプールを作り直す必要がある。
-    const bool needsRecreate = (contentSize.Width != m_poolWidth || contentSize.Height != m_poolHeight);
+    const int poolWidth = m_poolWidth.load();
+    const int poolHeight = m_poolHeight.load();
+    const bool sizeMismatch = (contentSize.Width != poolWidth || contentSize.Height != poolHeight);
 
-    if (needsRecreate) {
-        try {
-            frame.Close();
-        } catch (...) {
-        }
+    if (sizeMismatch) {
+        // ここ（GraphicsCapture.dll のコールバックスレッド）で Recreate を呼ぶと失敗する。
+        // 「作り直しの依頼」を立てるだけにして、実際の Recreate は描画スレッドで行う。
+        // フレーム自体は捨てずに使い、実際にコピーできる範囲だけを描く。
+        m_recreateWidth.store(contentSize.Width);
+        m_recreateHeight.store(contentSize.Height);
+        m_recreateRequested.store(true);
 
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            ClosePendingFrameLocked(); // Recreate は既存フレームを無効化するので先に手放す
-            m_aspect = static_cast<float>(contentSize.Width) / static_cast<float>(contentSize.Height);
+        if (m_recreateFailures.load() == 0 && (arrived <= 3 || (arrived % 300) == 0)) {
+            DebugLog(
+                L"映像サイズ %dx%d がプール %dx%d と不一致。描画スレッドで Recreate を依頼します。",
+                contentSize.Width, contentSize.Height, poolWidth, poolHeight);
         }
-        try {
-            m_framePool.Recreate(
-                m_rtDevice,
-                wgdx::DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                2,
-                contentSize);
-            m_poolWidth = contentSize.Width;
-            m_poolHeight = contentSize.Height;
-        } catch (...) {
-            // 失敗したらサイズを更新せず、次のフレームでもう一度試す
-        }
-        return;
     }
 
     {
@@ -226,8 +303,179 @@ void CaptureSource::OnFrameArrived(wgc::Direct3D11CaptureFramePool const& pool, 
         }
         ClosePendingFrameLocked(); // 描画されなかった古いフレームを返却
         m_pending = frame;
+        m_pendingContentWidth = contentSize.Width;
+        m_pendingContentHeight = contentSize.Height;
         m_aspect = static_cast<float>(contentSize.Width) / static_cast<float>(contentSize.Height);
     }
+}
+
+void CaptureSource::HandleRecreateRequest() {
+    if (!m_recreateRequested.load() || m_stopped.load()) {
+        return;
+    }
+    if (!m_framePool || !m_rtDevice) {
+        return;
+    }
+
+    const uint64_t now = GetTickCount64();
+    if (now < m_nextRecreateAttemptTick) {
+        return; // 失敗直後は少し待ってから再試行する
+    }
+
+    const int width = m_recreateWidth.load();
+    const int height = m_recreateHeight.load();
+    if (width <= 0 || height <= 0) {
+        m_recreateRequested.store(false);
+        return;
+    }
+
+    try {
+        m_framePool.Recreate(
+            m_rtDevice,
+            wgdx::DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            2,
+            ::winrt::Windows::Graphics::SizeInt32{ width, height });
+
+        m_poolWidth.store(width);
+        m_poolHeight.store(height);
+        m_recreateRequested.store(false);
+        m_recreateAttempts = 0;
+        m_nextRecreateAttemptTick = 0;
+        DebugLog(L"Recreate 成功: pool=%dx%d", width, height);
+    } catch (hresult_error const& error) {
+        const uint64_t failures = m_recreateFailures.fetch_add(1) + 1;
+        ++m_recreateAttempts;
+
+        // 連続で失敗しても毎フレーム呼び続けないよう、試行回数に応じて間隔を空ける（最大 2 秒）。
+        uint64_t delay = 100;
+        for (int i = 1; i < m_recreateAttempts && delay < 2000; ++i) {
+            delay *= 2;
+        }
+        m_nextRecreateAttemptTick = now + (std::min)(delay, static_cast<uint64_t>(2000));
+
+        if (failures <= 5 || (failures % 20) == 0) {
+            DebugLog(
+                L"Recreate 失敗 (%llu 回目, %dx%d): %s",
+                static_cast<unsigned long long>(failures),
+                width,
+                height,
+                DescribeError(error).c_str());
+        }
+    } catch (...) {
+        ++m_recreateAttempts;
+        m_nextRecreateAttemptTick = now + 500;
+        DebugLog(L"Recreate 失敗 (不明な例外)");
+    }
+}
+
+ID3D11ShaderResourceView* CaptureSource::CopyPendingFrameLocked(ID3D11DeviceContext* context, ID3D11Device* device) {
+    if (!m_pending) {
+        return m_srv.get();
+    }
+
+    auto frameTexture = GetTextureFromSurface(m_pending.Surface());
+    if (!frameTexture) {
+        const uint64_t failures = m_textureFailures.fetch_add(1) + 1;
+        if (failures <= 3 || (failures % 120) == 0) {
+            DebugLog(L"フレームのサーフェスから D3D11 テクスチャを取得できません (%llu 回目)",
+                static_cast<unsigned long long>(failures));
+        }
+        ClosePendingFrameLocked();
+        return m_srv.get();
+    }
+
+    D3D11_TEXTURE2D_DESC desc{};
+    frameTexture->GetDesc(&desc);
+
+    const int frameWidth = static_cast<int>(desc.Width);
+    const int frameHeight = static_cast<int>(desc.Height);
+
+    // 映像サイズ（ContentSize）とプールのサーフェスサイズがずれていても、
+    // 実際に存在する範囲だけをコピーして描く。
+    int copyWidth = m_pendingContentWidth > 0 ? m_pendingContentWidth : frameWidth;
+    int copyHeight = m_pendingContentHeight > 0 ? m_pendingContentHeight : frameHeight;
+    copyWidth = (std::min)(copyWidth, frameWidth);
+    copyHeight = (std::min)(copyHeight, frameHeight);
+
+    if (copyWidth <= 0 || copyHeight <= 0) {
+        ClosePendingFrameLocked();
+        return m_srv.get();
+    }
+
+    const bool needNewTexture =
+        !m_texture ||
+        m_texWidth != copyWidth ||
+        m_texHeight != copyHeight ||
+        m_texFormat != desc.Format;
+
+    if (needNewTexture) {
+        m_srv = nullptr;
+        m_texture = nullptr;
+
+        D3D11_TEXTURE2D_DESC copyDesc{};
+        copyDesc.Width = static_cast<UINT>(copyWidth);
+        copyDesc.Height = static_cast<UINT>(copyHeight);
+        copyDesc.MipLevels = 1;
+        copyDesc.ArraySize = 1;
+        copyDesc.Format = desc.Format;
+        copyDesc.SampleDesc.Count = 1;
+        copyDesc.SampleDesc.Quality = 0;
+        copyDesc.Usage = D3D11_USAGE_DEFAULT;
+        copyDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        copyDesc.CPUAccessFlags = 0;
+        copyDesc.MiscFlags = 0;
+
+        if (FAILED(device->CreateTexture2D(&copyDesc, nullptr, m_texture.put()))) {
+            m_texture = nullptr;
+            const uint64_t failures = m_textureFailures.fetch_add(1) + 1;
+            if (failures <= 3 || (failures % 120) == 0) {
+                DebugLog(L"CreateTexture2D 失敗 (%dx%d, %llu 回目)",
+                    copyWidth, copyHeight, static_cast<unsigned long long>(failures));
+            }
+        } else {
+            D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+            srvDesc.Format = copyDesc.Format;
+            srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            srvDesc.Texture2D.MipLevels = 1;
+            srvDesc.Texture2D.MostDetailedMip = 0;
+            if (FAILED(device->CreateShaderResourceView(m_texture.get(), &srvDesc, m_srv.put()))) {
+                m_srv = nullptr;
+                m_texture = nullptr;
+                DebugLog(L"CreateShaderResourceView 失敗");
+            } else {
+                m_texWidth = copyWidth;
+                m_texHeight = copyHeight;
+                m_texFormat = copyDesc.Format;
+            }
+        }
+    }
+
+    if (m_texture) {
+        // フレームのテクスチャは Close すると無効になるので、自前のテクスチャへ複製する。
+        // ContentSize のぶんだけ（プールのサーフェスが大きい場合に備えて範囲指定で）コピーする。
+        const D3D11_BOX sourceBox{
+            0,
+            0,
+            0,
+            static_cast<UINT>(copyWidth),
+            static_cast<UINT>(copyHeight),
+            1,
+        };
+        context->CopySubresourceRegion(
+            m_texture.get(),
+            0,
+            0,
+            0,
+            0,
+            frameTexture.get(),
+            0,
+            &sourceBox);
+
+        m_aspect = static_cast<float>(copyWidth) / static_cast<float>(copyHeight);
+    }
+
+    ClosePendingFrameLocked();
+    return m_srv.get();
 }
 
 ID3D11ShaderResourceView* CaptureSource::AcquireLatest(ID3D11DeviceContext* context, ID3D11Device* device) {
@@ -235,61 +483,26 @@ ID3D11ShaderResourceView* CaptureSource::AcquireLatest(ID3D11DeviceContext* cont
         return nullptr;
     }
 
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (!m_pending) {
-        return m_srv.get();
+    ID3D11ShaderResourceView* result = nullptr;
+    try {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        result = CopyPendingFrameLocked(context, device);
+    } catch (hresult_error const& error) {
+        const uint64_t failures = m_textureFailures.fetch_add(1) + 1;
+        if (failures <= 3 || (failures % 120) == 0) {
+            DebugLog(L"フレームのコピーで例外: %s", DescribeError(error).c_str());
+        }
+        std::lock_guard<std::mutex> lock(m_mutex);
+        result = m_srv.get();
+    } catch (...) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        result = m_srv.get();
     }
 
-    auto frameTexture = GetTextureFromSurface(m_pending.Surface());
-    if (frameTexture) {
-        D3D11_TEXTURE2D_DESC desc{};
-        frameTexture->GetDesc(&desc);
+    // プールの作り直しは描画スレッド（このスレッド）で行う。
+    HandleRecreateRequest();
 
-        const bool needNewTexture =
-            !m_texture ||
-            m_texWidth != static_cast<int>(desc.Width) ||
-            m_texHeight != static_cast<int>(desc.Height) ||
-            m_texFormat != desc.Format;
-
-        if (needNewTexture) {
-            m_srv = nullptr;
-            m_texture = nullptr;
-
-            D3D11_TEXTURE2D_DESC copyDesc = desc;
-            copyDesc.Usage = D3D11_USAGE_DEFAULT;
-            copyDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            copyDesc.CPUAccessFlags = 0;
-            copyDesc.MiscFlags = 0;
-            copyDesc.MipLevels = 1;
-            copyDesc.ArraySize = 1;
-            copyDesc.SampleDesc.Count = 1;
-            copyDesc.SampleDesc.Quality = 0;
-
-            if (SUCCEEDED(device->CreateTexture2D(&copyDesc, nullptr, m_texture.put()))) {
-                D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
-                srvDesc.Format = copyDesc.Format;
-                srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-                srvDesc.Texture2D.MipLevels = 1;
-                srvDesc.Texture2D.MostDetailedMip = 0;
-                if (FAILED(device->CreateShaderResourceView(m_texture.get(), &srvDesc, m_srv.put()))) {
-                    m_srv = nullptr;
-                    m_texture = nullptr;
-                } else {
-                    m_texWidth = static_cast<int>(desc.Width);
-                    m_texHeight = static_cast<int>(desc.Height);
-                    m_texFormat = desc.Format;
-                }
-            }
-        }
-
-        if (m_texture) {
-            // フレームのテクスチャは Close すると無効になるので、自前のテクスチャへ複製する。
-            context->CopyResource(m_texture.get(), frameTexture.get());
-        }
-    }
-
-    ClosePendingFrameLocked();
-    return m_srv.get();
+    return result;
 }
 
 } // namespace mcv

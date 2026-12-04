@@ -85,9 +85,18 @@ src/WindowPicker.h, .cpp   キャプチャ可能なウィンドウの列挙と�
   WinRT 側へは `CreateDirect3D11DeviceFromDXGIDevice` で橋渡ししています。
 - **スレッド**: `Direct3D11CaptureFramePool::CreateFreeThreaded` を使うため、フレームは専用スレッドに届きます。
   フレーム（`Direct3D11CaptureFrame`）は mutex で受け渡し、描画スレッドで自前のテクスチャへ
-  `CopyResource` してから `Close()` します。D3D11 のイミディエイトコンテキストは描画スレッドのみが触ります。
+  `CopySubresourceRegion` してから `Close()` します。D3D11 のイミディエイトコンテキストは描画スレッドのみが触ります。
+  キャプチャ側スレッドも同じデバイスに触るため、デバイス作成直後に
+  `ID3D11Multithread::SetMultithreadProtected(TRUE)` を有効にしています。
 - **ソースのリサイズ**: フレームプールのサーフェスは作ったときのサイズ固定なので、
-  `ContentSize` が変わったら `Direct3D11CaptureFramePool::Recreate` で作り直します（1 フレームだけ古い絵が残ります）。
+  `ContentSize` がプールのサイズと変わったら `Direct3D11CaptureFramePool::Recreate` で作り直します。
+  **`Recreate` は GraphicsCapture のコールバックスレッドから呼ぶと失敗する**ため、
+  `FrameArrived` では「作り直しの依頼」を立てるだけにし、実際の `Recreate` は
+  プールを作ったのと同じ描画スレッド（`AcquireLatest` の末尾）で実行します。失敗したときは
+  バックオフしながら再試行し、その間も届いたフレームの `ContentSize` ぶんだけをコピーして表示を続けます
+  （映像が消えてプレースホルダーのまま固まらない）。
+- **切り分け**: フレームが届かない／コピーできないときは、`OutputDebugStringW`（VS の「出力」ウィンドウ）に
+  受信数・`Recreate` の HRESULT・サイズの不一致などを簡潔に出します。
 - **描画**: 4 頂点の TriangleStrip を `SV_VertexID` から生成し、矩形を NDC の定数バッファで渡します。
   テクスチャ用と単色（枠・プレースホルダー）用の 2 つのピクセルシェーダーを実行時に `D3DCompile` しています。
 - **描画ペース**: `Present(1, 0)`（VSync 待ち）でフレームレートを整え、メッセージループは `PeekMessage` で回します。

@@ -37,7 +37,17 @@ public:
 
 private:
     void OnFrameArrived(wgc::Direct3D11CaptureFramePool const& pool, winrt::Windows::Foundation::IInspectable const& args);
+    void ProcessFrame(wgc::Direct3D11CaptureFramePool const& pool);
     void ClosePendingFrameLocked();
+    void WaitForCallbackIdle();
+
+    // m_mutex を保持した状態で呼ぶ。受け取ったフレームを自前のテクスチャへコピーして SRV を返す。
+    ID3D11ShaderResourceView* CopyPendingFrameLocked(ID3D11DeviceContext* context, ID3D11Device* device);
+
+    // プールのサイズが実際の映像サイズと合っていないときに Recreate する。
+    // Recreate はフレームプールを作ったのと同じスレッド（＝描画スレッド）から呼ぶ必要があるため、
+    // FrameArrived のコールバックスレッドでは「依頼を立てる」だけにして、ここ（描画スレッド）で実行する。
+    void HandleRecreateRequest();
 
     wgc::GraphicsCaptureItem m_item{ nullptr };
     wgc::Direct3D11CaptureFramePool m_framePool{ nullptr };
@@ -49,11 +59,20 @@ private:
     std::wstring m_title;
     winrt::event_token m_frameArrivedToken{};
     bool m_handlerRegistered = false;
-    int m_poolWidth = 0;
-    int m_poolHeight = 0;
+
+    // フレームプールのサーフェスサイズ。コールバックスレッドからも読むので atomic。
+    std::atomic<int> m_poolWidth{ 0 };
+    std::atomic<int> m_poolHeight{ 0 };
+
+    // FrameArrived 側から描画スレッドへ渡す「作り直し依頼」。
+    std::atomic<bool> m_recreateRequested{ false };
+    std::atomic<int> m_recreateWidth{ 0 };
+    std::atomic<int> m_recreateHeight{ 0 };
 
     mutable std::mutex m_mutex;
     wgc::Direct3D11CaptureFrame m_pending{ nullptr };
+    int m_pendingContentWidth = 0;
+    int m_pendingContentHeight = 0;
     winrt::com_ptr<ID3D11Texture2D> m_texture;
     winrt::com_ptr<ID3D11ShaderResourceView> m_srv;
     DXGI_FORMAT m_texFormat = DXGI_FORMAT_UNKNOWN;
@@ -61,8 +80,20 @@ private:
     int m_texHeight = 0;
     float m_aspect = 1.0f;
 
+    // 描画スレッドだけが触る再作成の状態（失敗時のバックオフ用）。
+    uint64_t m_nextRecreateAttemptTick = 0;
+    int m_recreateAttempts = 0;
+
+    // 切り分け用のカウンタ（OutputDebugStringW に出す）。
+    std::atomic<uint64_t> m_framesArrived{ 0 };
+    std::atomic<uint64_t> m_textureFailures{ 0 };
+    std::atomic<uint64_t> m_recreateFailures{ 0 };
+
     std::atomic<bool> m_stopped{ false };
     std::atomic<bool> m_closed{ false };
+
+    // 実行中の FrameArrived コールバックの数。Stop 時にこれが 0 になるのを待ってから破棄する。
+    std::atomic<int> m_callbacksActive{ 0 };
 };
 
 } // namespace mcv

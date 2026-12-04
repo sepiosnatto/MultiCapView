@@ -168,6 +168,17 @@ bool Renderer::CreateDeviceAndSwapChain(HWND hwnd, UINT width, UINT height) {
         return false;
     }
 
+    // Windows.Graphics.Capture のフリースレッドなフレームプール（および Recreate）は
+    // キャプチャ用の別スレッドからこの D3D11 デバイスにアクセスする。
+    // デバイスをマルチスレッド保護しておかないと、別スレッドからの操作が失敗したり
+    // デバイスが壊れたりするので、ここで必ず有効にする。
+    winrt::com_ptr<ID3D11Multithread> multithread;
+    if (SUCCEEDED(m_device->QueryInterface(IID_PPV_ARGS(multithread.put()))) && multithread) {
+        multithread->SetMultithreadProtected(TRUE);
+    } else {
+        OutputDebugStringW(L"[MCV] ID3D11Multithread を取得できませんでした（マルチスレッド保護なしで続行）\n");
+    }
+
     winrt::com_ptr<IDXGIDevice> dxgiDevice;
     hr = m_device->QueryInterface(IID_PPV_ARGS(dxgiDevice.put()));
     if (FAILED(hr)) {
