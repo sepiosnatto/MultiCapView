@@ -15,6 +15,7 @@ add_executable(MultiCapView WIN32
     src/App.cpp
     src/Renderer.cpp
     src/CaptureSource.cpp
+    src/DirectShowCommon.cpp
     src/VideoDeviceSource.cpp
     src/AudioMixer.cpp
     src/WindowPicker.cpp
@@ -45,13 +46,12 @@ target_link_libraries(MultiCapView PRIVATE
     dwmapi
     mmdevapi
     avrt
-    mfplat      # Media Foundation のコア（MFStartup / MFEnumDeviceSources / メディアタイプ）
-    mf          # MFCreateDeviceSource（デバイスのメディアソース）
-    mfreadwrite # ソースリーダー（MFCreateSourceReaderFromMediaSource）
-    mfuuid      # MFVideoFormat_RGB32 / MF_DEVSOURCE_ATTRIBUTE_* の GUID
+    strmiids    # DirectShow の GUID（CLSID_FilterGraph / MEDIATYPE_Video / PIN_CATEGORY_* など）
+    quartz      # DirectShow のエラー文字列・共通フィルタ
     user32
     gdi32
     ole32
+    oleaut32    # VARIANT / VariantClear（IMoniker のプロパティ読み出し）
     shell32
 )
 

@@ -6,12 +6,17 @@
 // で「指定したプロセス（とその子プロセス）が鳴らしている音だけ」を取り出し、
 // 音声を ON にしたソースぶんを加算ミックスして既定の出力デバイスへ流す。
 //
+// 録音デバイス（USB キャプチャボードの音声入力など）は DirectShow で取り込む。
+//   デバイス(CLSID_AudioInputDeviceCategory) → SampleGrabber(16bit PCM) → NullRenderer
+// リファレンスクロックを外してあるので、デバイスが作った音声が待たされずに届く。
+//
 // 構成:
-//   ソースごとのキャプチャスレッド(MTA) … プロセスループバックを開き、パケットを float にしてリングへ
+//   ソースごとのキャプチャスレッド(MTA) … プロセスループバック / DirectShow で音声を取り、float にしてリングへ
 //   ミックススレッド(1 本, MTA)     … 既定の出力デバイスを開き、各リングを足し合わせて書き込む
 //
 // 音声まわりで失敗してもアプリ本体（映像キャプチャ）は止めない。
 #include "AudioMixer.h"
+#include "DirectShowCommon.h"
 
 #include <objbase.h>
 #include <propidl.h>
@@ -42,13 +47,6 @@ const GUID kSubtypeIeeeFloat = {
 const GUID kSubtypePcm = {
     0x00000001, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
 
-// PKEY_Device_FriendlyName（{a45c254e-df1c-4efd-8020-67d146a850e0}, pid 14）の自前定義。
-// functiondiscoverykeys_devpkey.h の PKEY_Device_FriendlyName は INITGUID を定義しないと
-// 実体が無くリンクエラーになりやすいので、同じ値の PROPERTYKEY をここで持っておく
-// （PROPERTYKEY は 16 バイトの GUID + DWORD だけで、追加のライブラリは要らない）。
-const PROPERTYKEY kPkeyDeviceFriendlyName = {
-    { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 14 };
-
 // VS の「出力」ウィンドウにだけ出る簡易ログ。
 void AudioLog(wchar_t const* format, ...) {
     wchar_t buffer[512]{};
@@ -60,26 +58,6 @@ void AudioLog(wchar_t const* format, ...) {
     ::OutputDebugStringW(L"[MCV/audio] ");
     ::OutputDebugStringW(buffer);
     ::OutputDebugStringW(L"\n");
-}
-
-// IMMDevice のフレンドリ名（「デジタル オーディオ インターフェイス (USB ...)」など）を取る。
-std::wstring ReadDeviceFriendlyName(IMMDevice* device) {
-    std::wstring name;
-    if (!device) {
-        return name;
-    }
-    winrt::com_ptr<IPropertyStore> store;
-    if (FAILED(device->OpenPropertyStore(STGM_READ, store.put())) || !store) {
-        return name;
-    }
-    PROPVARIANT value;
-    PropVariantInit(&value);
-    if (SUCCEEDED(store->GetValue(kPkeyDeviceFriendlyName, &value)) &&
-        value.vt == VT_LPWSTR && value.pwszVal != nullptr) {
-        name = value.pwszVal;
-    }
-    PropVariantClear(&value);
-    return name;
 }
 
 std::wstring FormatHresult(HRESULT hr) {
@@ -541,16 +519,21 @@ private:
 };
 
 // 1 本の録音デバイス（USB キャプチャボードの音声入力など）のキャプチャ。
-// WASAPI の共有モード（排他にしない）で、イベント駆動・20ms バッファで低遅延に読む。
-// 取得した音声は、ミキサーの出力フォーマット（出力デバイスと同じチャンネル数・
-// サンプリング周波数の float インターリーブ）へ変換して同じリングへ積む。
+//
+// AmarecTV と同じ DirectShow の CLSID_AudioInputDeviceCategory でデバイスを開き、
+//   デバイス → SampleGrabber（16bit PCM を要求）→ NullRenderer
+// のグラフで音声を受け取る。グラフは IMediaFilter::SetSyncSource(nullptr) で
+// リファレンスクロックを外してあるので、デバイスが作った音声が待たされずに BufferCB へ来る。
+//
+// 受け取った形式（16bit PCM が基本。float32 のデバイスもある）は、ミキサーの出力
+// フォーマット（出力デバイスと同じチャンネル数・サンプリング周波数の float インターリーブ）
+// へ変換して同じリングへ積む（出力側の WASAPI ミキサーはそのまま使える）。
 class InputCapture {
 public:
-    InputCapture(std::wstring endpointId, WAVEFORMATEX const& targetFormat)
-        : m_endpointId(std::move(endpointId))
+    InputCapture(std::wstring devicePath, WAVEFORMATEX const& targetFormat)
+        : m_devicePath(std::move(devicePath))
         , m_targetChannels(targetFormat.nChannels)
-        , m_targetRate(targetFormat.nSamplesPerSec)
-        , m_targetFormat(targetFormat) {
+        , m_targetRate(targetFormat.nSamplesPerSec) {
         // 2 秒ぶん。ミックス側が詰まっても取りこぼしにくいように少し多めに持つ。
         m_ring.Reset(
             static_cast<size_t>(m_targetRate) * static_cast<size_t>(m_targetChannels) * 2);
@@ -562,6 +545,13 @@ public:
     InputCapture& operator=(InputCapture const&) = delete;
 
     bool Start(DWORD timeoutMs) {
+        m_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!m_stopEvent) {
+            std::lock_guard<std::mutex> lock(m_initMutex);
+            m_error = L"録音デバイス用のイベントを作成できませんでした。";
+            return false;
+        }
+
         m_thread = std::thread(&InputCapture::ThreadMain, this);
 
         std::unique_lock<std::mutex> lock(m_initMutex);
@@ -571,10 +561,13 @@ public:
             [this] { return m_ready.load(); });
         if (!signalled) {
             m_stop.store(true);
+            SetEvent(m_stopEvent);
             lock.unlock();
             if (m_thread.joinable()) {
                 m_thread.join();
             }
+            CloseHandle(m_stopEvent);
+            m_stopEvent = nullptr;
             std::lock_guard<std::mutex> guard(m_initMutex);
             if (m_error.empty()) {
                 m_error = L"録音デバイスの開始がタイムアウトしました。";
@@ -587,11 +580,22 @@ public:
     void Stop() {
         if (!m_thread.joinable()) {
             m_running.store(false);
+            if (m_stopEvent) {
+                CloseHandle(m_stopEvent);
+                m_stopEvent = nullptr;
+            }
             return;
         }
         m_stop.store(true);
+        if (m_stopEvent) {
+            SetEvent(m_stopEvent);
+        }
         m_thread.join();
         m_running.store(false);
+        if (m_stopEvent) {
+            CloseHandle(m_stopEvent);
+            m_stopEvent = nullptr;
+        }
     }
 
     bool IsRunning() const noexcept { return m_running.load(); }
@@ -599,6 +603,8 @@ public:
     SampleRing& Ring() noexcept { return m_ring; }
 
 private:
+    class GrabberCallback;
+
     void ThreadMain() {
         const HRESULT comInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         const bool comOwned = SUCCEEDED(comInit);
@@ -611,10 +617,22 @@ private:
             return;
         }
 
-        const HRESULT hr = InitializeStream();
+        const HRESULT hr = OpenGraph();
         if (FAILED(hr)) {
-            PublishReady(L"この録音デバイスを開けませんでした（" + FormatHresult(hr) + L"）");
-            ReleaseStream();
+            CloseGraph();
+            PublishReady(m_openMessage.empty()
+                    ? (L"この録音デバイスを開けませんでした（" + FormatHresult(hr) + L"）")
+                    : (m_openMessage + L"（" + FormatHresult(hr) + L"）"));
+            if (comOwned) {
+                CoUninitialize();
+            }
+            return;
+        }
+
+        const HRESULT runResult = m_control ? m_control->Run() : E_FAIL;
+        if (FAILED(runResult)) {
+            CloseGraph();
+            PublishReady(L"録音デバイスの再生（Run）を開始できませんでした（" + FormatHresult(runResult) + L"）");
             if (comOwned) {
                 CoUninitialize();
             }
@@ -622,22 +640,36 @@ private:
         }
 
         AudioLog(
-            L"録音デバイスのキャプチャ開始: %s, %u ch / %lu Hz → %u ch / %lu Hz（%s）",
-            m_endpointId.c_str(),
+            L"録音デバイスのキャプチャ開始: %s, %u ch / %lu Hz / %u bit → %u ch / %lu Hz%s",
+            m_sourceName.empty() ? m_devicePath.c_str() : m_sourceName.c_str(),
             static_cast<unsigned>(m_sourceChannels),
             static_cast<unsigned long>(m_sourceRate),
+            static_cast<unsigned>(m_sourceBytesPerSample) * 8u,
             static_cast<unsigned>(m_targetChannels),
             static_cast<unsigned long>(m_targetRate),
-            m_converted ? L"エンジン変換" : L"自前変換");
+            m_needsConvert ? L"（変換あり）" : L"");
 
         m_running.store(true);
         PublishReady(std::wstring());
 
-        CaptureLoop();
+        while (!m_stop.load() && !m_closed.load()) {
+            const DWORD waitResult = WaitForSingleObject(m_stopEvent, 50);
+            if (waitResult == WAIT_FAILED) {
+                break;
+            }
+            if (waitResult == WAIT_OBJECT_0) {
+                break;
+            }
+            PumpGraphEvents();
+        }
 
         m_running.store(false);
-        ReleaseStream();
-        AudioLog(L"録音デバイスのキャプチャ終了: %s", m_endpointId.c_str());
+        CloseGraph();
+        m_ring.Clear();
+        AudioLog(
+            L"録音デバイスのキャプチャ終了: %s（受信 %.1f KB）",
+            m_devicePath.c_str(),
+            static_cast<double>(m_bytesReceived.load()) / 1024.0);
         if (comOwned) {
             CoUninitialize();
         }
@@ -654,131 +686,270 @@ private:
         m_initCv.notify_all();
     }
 
-    // ミキサーの出力フォーマット（16bit PCM・出力デバイスと同じチャンネル数/レート）で
-    // 共有モードに開く。エンジン側の変換（AUTOCONVERTPCM）を受け付けるデバイスは
-    // こちらだけで済む（一番簡単で低遅延）。
-    HRESULT InitializeStream() {
-        winrt::com_ptr<IMMDeviceEnumerator> enumerator;
-        HRESULT hr = CoCreateInstance(
-            __uuidof(MMDeviceEnumerator),
-            nullptr,
-            CLSCTX_ALL,
-            __uuidof(IMMDeviceEnumerator),
-            enumerator.put_void());
-        if (FAILED(hr) || !enumerator) {
-            return FAILED(hr) ? hr : E_NOINTERFACE;
-        }
-
-        hr = enumerator->GetDevice(m_endpointId.c_str(), m_device.put());
-        if (FAILED(hr) || !m_device) {
-            return FAILED(hr) ? hr : E_NOINTERFACE;
-        }
-
-        hr = m_device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, m_client.put_void());
-        if (FAILED(hr) || !m_client) {
-            return FAILED(hr) ? hr : E_NOINTERFACE;
-        }
-
-        WAVEFORMATEX target = m_targetFormat;
-        hr = m_client->Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_EVENTCALLBACK |
-                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-            200000, // 20ms（小さめのバッファで低遅延に）
-            0,
-            &target,
-            nullptr);
-
-        m_converted = SUCCEEDED(hr);
-        if (FAILED(hr)) {
-            // 変換を受け付けないデバイス向けのフォールバック:
-            // デバイスのミックスフォーマットで開いて、こちら側で変換する。
-            AudioLog(
-                L"録音デバイスは指定フォーマットで開けませんでした（%s）。ミックスフォーマットで開きます。",
-                FormatHresult(hr).c_str());
-            hr = InitializeWithDeviceFormat();
-            if (FAILED(hr)) {
-                return hr;
-            }
-        }
-
-        m_sampleEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        if (!m_sampleEvent) {
-            return HRESULT_FROM_WIN32(GetLastError());
-        }
-
-        hr = m_client->SetEventHandle(m_sampleEvent);
-        if (FAILED(hr)) {
-            return hr;
-        }
-
-        hr = m_client->GetService(__uuidof(IAudioCaptureClient), m_capture.put_void());
-        if (FAILED(hr)) {
-            return hr;
-        }
-
-        return m_client->Start();
+    HRESULT Fail(HRESULT hr, std::wstring message) {
+        AudioLog(L"%s（%s）", message.c_str(), FormatHresult(hr).c_str());
+        m_openMessage = std::move(message);
+        return FAILED(hr) ? hr : E_FAIL;
     }
 
-    // デバイスのミックスフォーマット（float32 / 16bit PCM）で開き、変換の設定を覚えておく。
-    HRESULT InitializeWithDeviceFormat() {
-        WAVEFORMATEX* mixFormat = nullptr;
-        HRESULT hr = m_client->GetMixFormat(&mixFormat);
-        if (FAILED(hr) || !mixFormat) {
-            if (mixFormat) {
-                CoTaskMemFree(mixFormat);
-            }
-            return FAILED(hr) ? hr : E_FAIL;
+    // グラフ（デバイス → SampleGrabber → NullRenderer）を組み立てる。
+    HRESULT OpenGraph() {
+        // 1) デバイス
+        winrt::com_ptr<IMoniker> moniker;
+        std::wstring friendlyName;
+        HRESULT hr = ds::FindDeviceMoniker(CLSID_AudioInputDeviceCategory, m_devicePath, moniker, friendlyName);
+        if (FAILED(hr)) {
+            return Fail(hr, L"録音デバイスが見つかりませんでした。USB を抜き差ししたときは選び直してください。");
+        }
+        m_sourceName = friendlyName;
+
+        hr = moniker->BindToObject(nullptr, nullptr, IID_IBaseFilter, m_sourceFilter.put_void());
+        if (FAILED(hr) || !m_sourceFilter) {
+            return Fail(FAILED(hr) ? hr : E_NOINTERFACE, L"録音デバイスを開けませんでした");
         }
 
-        const WORD tag = mixFormat->wFormatTag;
-        const WORD channels = mixFormat->nChannels;
-        const DWORD rate = mixFormat->nSamplesPerSec;
-        const WORD bits = mixFormat->wBitsPerSample;
+        // 2) グラフ
+        hr = CoCreateInstance(
+            CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER, IID_IGraphBuilder, m_graph.put_void());
+        if (FAILED(hr) || !m_graph) {
+            return Fail(FAILED(hr) ? hr : E_NOINTERFACE, L"DirectShow のフィルタグラフを作成できませんでした");
+        }
+        hr = CoCreateInstance(
+            CLSID_CaptureGraphBuilder2,
+            nullptr,
+            CLSCTX_INPROC_SERVER,
+            IID_ICaptureGraphBuilder2,
+            m_builder.put_void());
+        if (FAILED(hr) || !m_builder) {
+            return Fail(FAILED(hr) ? hr : E_NOINTERFACE, L"キャプチャグラフビルダーを作成できませんでした");
+        }
+        hr = m_builder->SetFiltergraph(m_graph.get());
+        if (FAILED(hr)) {
+            return Fail(hr, L"フィルタグラフをキャプチャグラフビルダーに設定できませんでした");
+        }
+        hr = m_graph->AddFilter(m_sourceFilter.get(), L"MCV Audio Capture");
+        if (FAILED(hr)) {
+            return Fail(hr, L"録音デバイスをグラフへ追加できませんでした");
+        }
 
-        bool isFloat = (tag == WAVE_FORMAT_IEEE_FLOAT);
-        if (tag == WAVE_FORMAT_EXTENSIBLE) {
+        // 3) 出力ピン
+        winrt::com_ptr<IPin> capturePin;
+        hr = ds::FindCapturePin(
+            m_builder.get(), m_sourceFilter.get(), &PIN_CATEGORY_CAPTURE, MEDIATYPE_Audio, capturePin);
+        if (FAILED(hr) || !capturePin) {
+            hr = ds::FindCapturePin(
+                m_builder.get(), m_sourceFilter.get(), nullptr, MEDIATYPE_Audio, capturePin);
+        }
+        if (FAILED(hr) || !capturePin) {
+            return Fail(E_FAIL, L"この録音デバイスに音声の出力ピンがありません");
+        }
+
+        // 4) 16bit PCM（出力に近いレート・チャンネル）を要求する。通らなければ既定のまま。
+        const bool formatSet = SelectAndSetAudioFormat(capturePin.get(), m_targetRate, m_targetChannels, m_chosenFormat);
+        if (!formatSet) {
+            AudioLog(L"録音デバイスに 16bit PCM を要求できませんでした。デバイスの既定の形式で受け取ります。");
+        }
+
+        // 5) SampleGrabber と NullRenderer
+        hr = CoCreateInstance(
+            CLSID_SampleGrabber, nullptr, CLSCTX_INPROC_SERVER, IID_IBaseFilter, m_grabberFilter.put_void());
+        if (FAILED(hr) || !m_grabberFilter) {
+            return Fail(FAILED(hr) ? hr : E_NOINTERFACE, L"SampleGrabber を作成できませんでした");
+        }
+        hr = m_grabberFilter->QueryInterface(IID_ISampleGrabber, m_grabber.put_void());
+        if (FAILED(hr) || !m_grabber) {
+            return Fail(FAILED(hr) ? hr : E_NOINTERFACE, L"SampleGrabber のインターフェースを取得できませんでした");
+        }
+        m_grabber->SetBufferSamples(FALSE); // 最新のバッファを BufferCB で直接受け取る
+        m_grabber->SetOneShot(FALSE);
+
+        if (formatSet) {
+            AM_MEDIA_TYPE audioType{};
+            audioType.majortype = MEDIATYPE_Audio;
+            audioType.subtype = MEDIASUBTYPE_PCM;
+            audioType.formattype = FORMAT_WaveFormatEx;
+            audioType.cbFormat = sizeof(WAVEFORMATEX);
+            audioType.pbFormat = reinterpret_cast<BYTE*>(&m_chosenFormat);
+            if (FAILED(m_grabber->SetMediaType(&audioType))) {
+                AudioLog(L"SampleGrabber に音声形式を指定できませんでした。");
+            }
+        }
+
+        hr = m_graph->AddFilter(m_grabberFilter.get(), L"MCV Audio Sample Grabber");
+        if (FAILED(hr)) {
+            return Fail(hr, L"SampleGrabber をグラフへ追加できませんでした");
+        }
+
+        hr = CoCreateInstance(
+            CLSID_NullRenderer, nullptr, CLSCTX_INPROC_SERVER, IID_IBaseFilter, m_nullRenderer.put_void());
+        if (FAILED(hr) || !m_nullRenderer) {
+            return Fail(FAILED(hr) ? hr : E_NOINTERFACE, L"NullRenderer を作成できませんでした");
+        }
+        hr = m_graph->AddFilter(m_nullRenderer.get(), L"MCV Null Renderer");
+        if (FAILED(hr)) {
+            return Fail(hr, L"NullRenderer をグラフへ追加できませんでした");
+        }
+
+        // 6) 接続
+        hr = ConnectGraph(capturePin.get());
+        if (FAILED(hr)) {
+            return Fail(hr, L"録音デバイスの音声を SampleGrabber へ接続できませんでした");
+        }
+
+        // 7) コールバック（参照カウント 1 を m_callback が持ち、SetCallback がさらに 1 つ持つ）
+        auto* callback = new (std::nothrow) GrabberCallback(this);
+        if (callback == nullptr) {
+            return Fail(E_OUTOFMEMORY, L"コールバック用のメモリを確保できませんでした");
+        }
+        m_callback.attach(callback);
+        m_callbackRaw = callback;
+        hr = m_grabber->SetCallback(callback, 1); // 1 = BufferCB
+        if (FAILED(hr)) {
+            return Fail(hr, L"SampleGrabber にコールバックを設定できませんでした");
+        }
+
+        // 8) 実際に届く音声の形式
+        AM_MEDIA_TYPE connectedType{};
+        hr = m_grabber->GetConnectedMediaType(&connectedType);
+        if (FAILED(hr)) {
+            return Fail(hr, L"SampleGrabber に届く音声の形式を取得できませんでした");
+        }
+        const HRESULT formatResult = ReadConnectedFormat(connectedType);
+        ds::FreeMediaTypeBlock(connectedType);
+        if (FAILED(formatResult)) {
+            return Fail(
+                formatResult,
+                m_openMessage.empty() ? std::wstring(L"この録音デバイスの音声形式には対応していません")
+                                      : m_openMessage);
+        }
+
+        // 9) リファレンスクロックを外す（遅延をためない）
+        const HRESULT clockResult = ds::DisableGraphClock(m_graph.get());
+        if (FAILED(clockResult)) {
+            AudioLog(
+                L"録音デバイスのリファレンスクロックを外せませんでした（%s）",
+                FormatHresult(clockResult).c_str());
+        }
+
+        // 10) 再生制御とイベント
+        hr = m_graph->QueryInterface(IID_IMediaControl, m_control.put_void());
+        if (FAILED(hr) || !m_control) {
+            return Fail(FAILED(hr) ? hr : E_NOINTERFACE, L"グラフの制御（IMediaControl）を取得できませんでした");
+        }
+        hr = m_graph->QueryInterface(IID_IMediaEvent, m_event.put_void());
+        if (FAILED(hr) || !m_event) {
+            m_event = nullptr;
+        }
+
+        return S_OK;
+    }
+
+    // デバイス → SampleGrabber → NullRenderer をつなぐ。
+    // 形式を指定したことでつながらないデバイス向けに、形式指定を外して作り直す段も用意する。
+    HRESULT ConnectGraph(IPin* capturePin) {
+        HRESULT hr = m_builder->RenderStream(
+            &PIN_CATEGORY_CAPTURE,
+            &MEDIATYPE_Audio,
+            m_sourceFilter.get(),
+            m_grabberFilter.get(),
+            m_nullRenderer.get());
+        if (SUCCEEDED(hr)) {
+            return S_OK;
+        }
+        AudioLog(L"RenderStream に失敗（%s）。手動で接続します。", FormatHresult(hr).c_str());
+
+        hr = ConnectManually(capturePin);
+        if (SUCCEEDED(hr)) {
+            return S_OK;
+        }
+
+        // 形式を問わず受け取って、こちら側で変換する（SampleGrabber の指定を外して再挑戦）。
+        AM_MEDIA_TYPE wildcard{};
+        wildcard.majortype = MEDIATYPE_Audio;
+        wildcard.subtype = GUID_NULL;
+        wildcard.formattype = GUID_NULL;
+        if (SUCCEEDED(m_grabber->SetMediaType(&wildcard))) {
+            AudioLog(L"SampleGrabber の形式指定を外して再挑戦します。");
+            hr = m_builder->RenderStream(
+                &PIN_CATEGORY_CAPTURE,
+                &MEDIATYPE_Audio,
+                m_sourceFilter.get(),
+                m_grabberFilter.get(),
+                m_nullRenderer.get());
+            if (SUCCEEDED(hr)) {
+                return S_OK;
+            }
+            hr = ConnectManually(capturePin);
+            if (SUCCEEDED(hr)) {
+                return S_OK;
+            }
+        }
+
+        return hr;
+    }
+
+    HRESULT ConnectManually(IPin* capturePin) {
+        winrt::com_ptr<IPin> grabberInput;
+        winrt::com_ptr<IPin> grabberOutput;
+        winrt::com_ptr<IPin> nullInput;
+        if (FAILED(ds::FindPinByDirection(m_grabberFilter.get(), PINDIR_INPUT, 0, grabberInput)) ||
+            FAILED(ds::FindPinByDirection(m_grabberFilter.get(), PINDIR_OUTPUT, 0, grabberOutput)) ||
+            FAILED(ds::FindPinByDirection(m_nullRenderer.get(), PINDIR_INPUT, 0, nullInput))) {
+            return E_FAIL;
+        }
+
+        HRESULT hr = m_graph->Connect(grabberOutput.get(), nullInput.get());
+        if (FAILED(hr) && hr != VFW_E_ALREADY_CONNECTED) {
+            return hr;
+        }
+        return m_graph->Connect(capturePin, grabberInput.get());
+    }
+
+    // SampleGrabber が受け取る形式（WAVEFORMATEX）を読み、変換の設定を覚える。
+    HRESULT ReadConnectedFormat(AM_MEDIA_TYPE const& mediaType) {
+        if (!IsEqualGUID(mediaType.formattype, FORMAT_WaveFormatEx) ||
+            mediaType.pbFormat == nullptr ||
+            mediaType.cbFormat < sizeof(WAVEFORMATEX)) {
+            return VFW_E_INVALIDMEDIATYPE;
+        }
+        auto const* format = reinterpret_cast<WAVEFORMATEX const*>(mediaType.pbFormat);
+        if (format->nChannels == 0 || format->nSamplesPerSec == 0) {
+            return VFW_E_INVALIDMEDIATYPE;
+        }
+
+        bool isFloat = (format->wFormatTag == WAVE_FORMAT_IEEE_FLOAT);
+        if (format->wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
             constexpr WORD kExtendedExtraBytes = 22;
-            if (mixFormat->cbSize >= kExtendedExtraBytes) {
-                const auto* extended = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(mixFormat);
+            if (format->cbSize >= kExtendedExtraBytes) {
+                auto const* extended = reinterpret_cast<WAVEFORMATEXTENSIBLE const*>(format);
                 isFloat = IsEqualGUID(extended->SubFormat, kSubtypeIeeeFloat) != 0;
                 if (!isFloat && !IsEqualGUID(extended->SubFormat, kSubtypePcm)) {
-                    isFloat = (bits == 32);
+                    isFloat = (format->wBitsPerSample == 32);
                 }
             } else {
-                isFloat = (bits == 32);
+                isFloat = (format->wBitsPerSample == 32);
             }
         }
 
-        const bool supported = (channels > 0) && (rate > 0) &&
-            ((isFloat && bits == 32) || (!isFloat && bits == 16));
-        if (!supported) {
-            CoTaskMemFree(mixFormat);
-            AudioLog(
-                L"録音デバイスのミックスフォーマット（%u bit, %u ch, %lu Hz）には対応していません。",
-                static_cast<unsigned>(bits),
-                static_cast<unsigned>(channels),
-                static_cast<unsigned long>(rate));
-            return AUDCLNT_E_UNSUPPORTED_FORMAT;
+        WORD bits = format->wBitsPerSample;
+        if (bits == 0 && format->nChannels != 0) {
+            bits = static_cast<WORD>((format->nBlockAlign / format->nChannels) * 8);
         }
 
-        hr = m_client->Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-            200000, // 20ms
-            0,
-            mixFormat,
-            nullptr);
-        CoTaskMemFree(mixFormat);
-        if (FAILED(hr)) {
-            return hr;
+        if (isFloat && bits != 32) {
+            m_openMessage = L"この録音デバイスの音声形式（float32 以外）には対応していません";
+            return E_FAIL;
+        }
+        if (!isFloat && bits != 8 && bits != 16 && bits != 32) {
+            m_openMessage = L"この録音デバイスの音声形式（" + std::to_wstring(bits) + L" bit）には対応していません";
+            return E_FAIL;
         }
 
         m_sourceIsFloat = isFloat;
-        m_sourceChannels = channels;
-        m_sourceRate = rate;
-        m_needsConvert =
-            (m_sourceChannels != m_targetChannels) || (m_sourceRate != m_targetRate);
+        m_sourceBytesPerSample = static_cast<WORD>(bits / 8);
+        m_sourceChannels = format->nChannels;
+        m_sourceRate = format->nSamplesPerSec;
+        m_needsConvert = (m_sourceChannels != m_targetChannels) || (m_sourceRate != m_targetRate);
         m_step = (m_sourceRate > 0 && m_targetRate > 0)
             ? static_cast<double>(m_sourceRate) / static_cast<double>(m_targetRate)
             : 1.0;
@@ -789,97 +960,196 @@ private:
         return S_OK;
     }
 
-    void ReleaseStream() {
-        if (m_client) {
-            m_client->Stop();
+    void CloseGraph() {
+        if (m_grabber) {
+            m_grabber->SetCallback(nullptr, 1);
         }
-        m_capture = nullptr;
-        m_client = nullptr;
-        m_device = nullptr;
-        if (m_sampleEvent) {
-            CloseHandle(m_sampleEvent);
-            m_sampleEvent = nullptr;
+        if (m_callbackRaw != nullptr) {
+            m_callbackRaw->Detach();
+            m_callbackRaw = nullptr;
         }
-        m_ring.Clear();
+        if (m_control) {
+            m_control->Stop();
+        }
+
+        m_callback = nullptr;
+        m_grabber = nullptr;
+        m_grabberFilter = nullptr;
+        m_nullRenderer = nullptr;
+        m_sourceFilter = nullptr;
+        m_event = nullptr;
+        m_control = nullptr;
+        m_builder = nullptr;
+        m_graph = nullptr;
     }
 
-    void CaptureLoop() {
-        while (!m_stop.load()) {
-            const DWORD waitResult = WaitForSingleObject(m_sampleEvent, 20);
-            if (waitResult == WAIT_FAILED) {
-                AudioLog(L"録音デバイスの待機に失敗: %s", m_endpointId.c_str());
-                return;
+    void PumpGraphEvents() {
+        if (!m_event) {
+            return;
+        }
+        long code = 0;
+        LONG_PTR parameter1 = 0;
+        LONG_PTR parameter2 = 0;
+        while (m_event->GetEvent(&code, &parameter1, &parameter2, 0) == S_OK) {
+            if (code == EC_DEVICE_LOST) {
+                if (parameter2 == 0) {
+                    AudioLog(L"録音デバイスが外れました（EC_DEVICE_LOST）");
+                    m_closed.store(true);
+                }
+            } else if (code == EC_ERRORABORT || code == EC_USERABORT) {
+                AudioLog(L"録音デバイスのグラフが中止されました（code=0x%08X）", static_cast<unsigned int>(code));
+                m_closed.store(true);
             }
-            if (waitResult == WAIT_OBJECT_0) {
-                DrainPackets();
-            }
+            m_event->FreeEventParams(code, parameter1, parameter2);
         }
     }
 
-    void DrainPackets() {
-        for (int guard = 0; guard < 128; ++guard) {
-            UINT32 packetFrames = 0;
-            if (FAILED(m_capture->GetNextPacketSize(&packetFrames)) || packetFrames == 0) {
-                return;
-            }
+    // 16bit PCM の候補を 1 つ選んで SetFormat する（成功したら chosen に形式が入る）。
+    bool SelectAndSetAudioFormat(IPin* pin, DWORD preferredRate, WORD preferredChannels, WAVEFORMATEX& chosen) {
+        if (!pin) {
+            return false;
+        }
+        winrt::com_ptr<IAMStreamConfig> config;
+        if (FAILED(pin->QueryInterface(IID_IAMStreamConfig, config.put_void())) || !config) {
+            return false;
+        }
+        int capabilityCount = 0;
+        int capabilitySize = 0;
+        if (FAILED(config->GetNumberOfCapabilities(&capabilityCount, &capabilitySize)) || capabilityCount <= 0) {
+            return false;
+        }
 
-            BYTE* data = nullptr;
-            UINT32 frames = 0;
-            DWORD flags = 0;
-            if (FAILED(m_capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr))) {
-                return;
+        int bestIndex = -1;
+        int bestScore = -1;
+        for (int index = 0; index < capabilityCount; ++index) {
+            BYTE* streamCaps = nullptr;
+            AM_MEDIA_TYPE mediaType{};
+            if (FAILED(config->GetStreamCaps(index, &streamCaps, &mediaType))) {
+                if (streamCaps != nullptr) {
+                    CoTaskMemFree(streamCaps);
+                }
+                continue;
             }
-
-            if (frames > 0) {
-                if (m_converted) {
-                    // エンジン側で 16bit PCM・出力フォーマットに変換済み。
-                    const size_t sampleCount =
-                        static_cast<size_t>(frames) * static_cast<size_t>(m_targetChannels);
-                    m_scratch.resize(sampleCount);
-                    if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
-                        std::memset(m_scratch.data(), 0, sampleCount * sizeof(float));
-                    } else {
-                        const short* source = reinterpret_cast<const short*>(data);
-                        for (size_t i = 0; i < sampleCount; ++i) {
-                            m_scratch[i] = static_cast<float>(source[i]) / 32768.0f;
-                        }
-                    }
-                    m_ring.Push(m_scratch.data(), m_scratch.size());
-                } else {
-                    ConvertAndPush(data, frames, flags);
+            bool usable = false;
+            WAVEFORMATEX const* format = nullptr;
+            if (IsEqualGUID(mediaType.formattype, FORMAT_WaveFormatEx) &&
+                mediaType.pbFormat != nullptr &&
+                mediaType.cbFormat >= sizeof(WAVEFORMATEX)) {
+                format = reinterpret_cast<WAVEFORMATEX const*>(mediaType.pbFormat);
+                usable = IsPcm16(format);
+            }
+            if (usable && format != nullptr) {
+                int score = 0;
+                if (format->nSamplesPerSec == preferredRate) {
+                    score += 10;
+                } else if (format->nSamplesPerSec == 48000) {
+                    score += 5;
+                } else if (format->nSamplesPerSec == 44100) {
+                    score += 3;
+                }
+                if (format->nChannels == preferredChannels) {
+                    score += 10;
+                } else if (format->nChannels == 2) {
+                    score += 5;
+                }
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestIndex = index;
                 }
             }
-
-            m_capture->ReleaseBuffer(frames);
+            CoTaskMemFree(streamCaps);
         }
+        if (bestIndex < 0) {
+            return false;
+        }
+
+        // 選んだ候補をもう一度取り出して SetFormat する（pbFormat は取り出した配列の中にある）。
+        BYTE* streamCaps = nullptr;
+        AM_MEDIA_TYPE mediaType{};
+        bool applied = false;
+        if (SUCCEEDED(config->GetStreamCaps(bestIndex, &streamCaps, &mediaType))) {
+            if (SUCCEEDED(config->SetFormat(&mediaType)) &&
+                mediaType.pbFormat != nullptr &&
+                mediaType.cbFormat >= sizeof(WAVEFORMATEX)) {
+                chosen = *reinterpret_cast<WAVEFORMATEX const*>(mediaType.pbFormat);
+                applied = true;
+            }
+        }
+        if (streamCaps != nullptr) {
+            CoTaskMemFree(streamCaps);
+        }
+        return applied;
     }
 
-    // ミックスフォーマット（float32 / 16bit PCM）→ ミキサーの出力フォーマット。
-    // チャンネル数（モノラルは複製、多い場合は先頭から）とサンプリング周波数（線形補間）を変換する。
-    void ConvertAndPush(BYTE const* data, UINT32 frames, DWORD flags) {
-        if (!data || frames == 0) {
+    // 16bit PCM（WAVE_FORMAT_PCM / WAVE_FORMAT_EXTENSIBLE + PCM）か。
+    static bool IsPcm16(WAVEFORMATEX const* format) {
+        if (!format) {
+            return false;
+        }
+        const WORD bits = format->wBitsPerSample;
+        if (format->wFormatTag == WAVE_FORMAT_PCM) {
+            return bits == 16;
+        }
+        if (format->wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
+            constexpr WORD kExtendedExtraBytes = 22;
+            if (format->cbSize < kExtendedExtraBytes) {
+                return false;
+            }
+            auto const* extended = reinterpret_cast<WAVEFORMATEXTENSIBLE const*>(format);
+            return IsEqualGUID(extended->SubFormat, kSubtypePcm) != 0 && bits == 16;
+        }
+        return false;
+    }
+
+    // BufferCB（DirectShow のストリーミングスレッド）から呼ばれる。
+    void OnAudioBuffer(BYTE const* data, long length) {
+        if (data == nullptr || length <= 0) {
+            return;
+        }
+        m_bytesReceived.fetch_add(static_cast<uint64_t>(length));
+        const size_t frameBytes =
+            static_cast<size_t>(m_sourceChannels) * static_cast<size_t>(m_sourceBytesPerSample);
+        if (frameBytes == 0) {
+            return;
+        }
+        const size_t frames = static_cast<size_t>(length) / frameBytes;
+        if (frames == 0) {
+            return;
+        }
+        ConvertAndPush(data, frames);
+    }
+
+    // 入力の PCM を float にして、チャンネル数とサンプリング周波数をミキサーの出力へ合わせる。
+    void ConvertAndPush(BYTE const* data, size_t frames) {
+        const size_t srcChannels = static_cast<size_t>(m_sourceChannels);
+        const size_t dstChannels = static_cast<size_t>(m_targetChannels);
+        if (srcChannels == 0 || dstChannels == 0 || frames == 0) {
             return;
         }
 
-        const size_t srcChannels = static_cast<size_t>(m_sourceChannels);
-        const size_t dstChannels = static_cast<size_t>(m_targetChannels);
-        const size_t srcSamples = static_cast<size_t>(frames) * srcChannels;
-
+        const size_t srcSamples = frames * srcChannels;
         if (m_sourceScratch.size() < srcSamples) {
             m_sourceScratch.resize(srcSamples);
         }
-        if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
-            std::fill(
-                m_sourceScratch.begin(),
-                m_sourceScratch.begin() + static_cast<std::ptrdiff_t>(srcSamples),
-                0.0f);
-        } else if (m_sourceIsFloat) {
+
+        if (m_sourceIsFloat) {
             std::memcpy(m_sourceScratch.data(), data, srcSamples * sizeof(float));
-        } else {
-            const short* source = reinterpret_cast<const short*>(data);
+        } else if (m_sourceBytesPerSample == 1) {
+            for (size_t i = 0; i < srcSamples; ++i) {
+                m_sourceScratch[i] = (static_cast<float>(data[i]) - 128.0f) / 128.0f;
+            }
+        } else if (m_sourceBytesPerSample == 2) {
+            const short* source = reinterpret_cast<short const*>(data);
             for (size_t i = 0; i < srcSamples; ++i) {
                 m_sourceScratch[i] = static_cast<float>(source[i]) / 32768.0f;
             }
+        } else if (m_sourceBytesPerSample == 4) {
+            const int* source = reinterpret_cast<int const*>(data);
+            for (size_t i = 0; i < srcSamples; ++i) {
+                m_sourceScratch[i] = static_cast<float>(static_cast<double>(source[i]) / 2147483648.0);
+            }
+        } else {
+            return;
         }
 
         if (!m_needsConvert) {
@@ -905,11 +1175,11 @@ private:
         double position = m_srcPos;
         while (position < static_cast<double>(frames)) {
             const size_t index0 = static_cast<size_t>(position);
-            if (index0 >= static_cast<size_t>(frames)) {
+            if (index0 >= frames) {
                 break;
             }
             const double fraction = position - static_cast<double>(index0);
-            const size_t index1 = (index0 + 1 < static_cast<size_t>(frames)) ? (index0 + 1) : index0;
+            const size_t index1 = (index0 + 1 < frames) ? (index0 + 1) : index0;
             const float blend = static_cast<float>(fraction);
             for (size_t channel = 0; channel < dstChannels; ++channel) {
                 const size_t source = sourceChannelFor(channel);
@@ -930,31 +1200,42 @@ private:
         }
     }
 
-    std::wstring m_endpointId;
+    std::wstring m_devicePath;
+    std::wstring m_sourceName;
+    std::wstring m_openMessage;
     WORD m_targetChannels = 2;
     DWORD m_targetRate = 48000;
-    WAVEFORMATEX m_targetFormat{};
+    WAVEFORMATEX m_chosenFormat{};
 
     SampleRing m_ring;
     std::thread m_thread;
+    HANDLE m_stopEvent = nullptr;
     std::atomic<bool> m_stop{ false };
     std::atomic<bool> m_running{ false };
     std::atomic<bool> m_ready{ false };
+    std::atomic<bool> m_closed{ false };
+    std::atomic<uint64_t> m_bytesReceived{ 0 };
     std::mutex m_initMutex;
     std::condition_variable m_initCv;
     std::wstring m_error;
 
-    winrt::com_ptr<IMMDevice> m_device;
-    winrt::com_ptr<IAudioClient> m_client;
-    winrt::com_ptr<IAudioCaptureClient> m_capture;
-    HANDLE m_sampleEvent = nullptr;
-    std::vector<float> m_scratch;
+    // DirectShow のグラフ（ワーカースレッドだけが触る）
+    winrt::com_ptr<IGraphBuilder> m_graph;
+    winrt::com_ptr<ICaptureGraphBuilder2> m_builder;
+    winrt::com_ptr<IMediaControl> m_control;
+    winrt::com_ptr<IMediaEvent> m_event;
+    winrt::com_ptr<IBaseFilter> m_sourceFilter;
+    winrt::com_ptr<IBaseFilter> m_grabberFilter;
+    winrt::com_ptr<ISampleGrabber> m_grabber;
+    winrt::com_ptr<IBaseFilter> m_nullRenderer;
+    winrt::com_ptr<ISampleGrabberCB> m_callback;
+    GrabberCallback* m_callbackRaw = nullptr;
 
-    // フォールバック（自前変換）用の設定
-    bool m_converted = true;      // エンジン側で変換してもらえたか
-    bool m_sourceIsFloat = true;  // 開いたフォーマットが float32 か
+    // 受け取る音声の形式（接続後に決まる）
+    bool m_sourceIsFloat = false;
     WORD m_sourceChannels = 2;
     DWORD m_sourceRate = 48000;
+    WORD m_sourceBytesPerSample = 2;
     bool m_needsConvert = false;
     double m_step = 1.0; // 入力 1 サンプルあたりに進む入力位置（srcRate / dstRate）
     double m_srcPos = 0.0;
@@ -962,50 +1243,79 @@ private:
     std::vector<float> m_convertScratch;
 };
 
-// 接続中の録音デバイス（eCapture / ACTIVE）を列挙する。
+// SampleGrabber のコールバック（DirectShow のストリーミングスレッドから呼ばれる）。
+class InputCapture::GrabberCallback final : public ISampleGrabberCB {
+public:
+    explicit GrabberCallback(InputCapture* owner) noexcept
+        : m_owner(owner) {}
+
+    void Detach() noexcept { m_owner.store(nullptr, std::memory_order_release); }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** object) override {
+        if (object == nullptr) {
+            return E_POINTER;
+        }
+        if (IsEqualGUID(riid, __uuidof(IUnknown)) || IsEqualGUID(riid, IID_ISampleGrabberCB)) {
+            *object = static_cast<ISampleGrabberCB*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *object = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return static_cast<ULONG>(::InterlockedIncrement(&m_refCount));
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+        const LONG remaining = ::InterlockedDecrement(&m_refCount);
+        if (remaining == 0) {
+            delete this;
+        }
+        return static_cast<ULONG>(remaining);
+    }
+
+    HRESULT STDMETHODCALLTYPE SampleCB(double, IMediaSample*) override { return S_OK; }
+
+    HRESULT STDMETHODCALLTYPE BufferCB(double, BYTE* buffer, long length) override {
+        InputCapture* owner = m_owner.load(std::memory_order_acquire);
+        if (owner == nullptr) {
+            return S_OK;
+        }
+        try {
+            owner->OnAudioBuffer(buffer, length);
+        } catch (...) {
+            // 例外を DirectShow のスレッドへ漏らさない
+        }
+        return S_OK;
+    }
+
+private:
+    ~GrabberCallback() = default;
+
+    std::atomic<InputCapture*> m_owner;
+    LONG m_refCount = 1;
+};
+
+// 接続中の録音デバイス（DirectShow の CLSID_AudioInputDeviceCategory）を列挙する。
+// AmarecTV などと同じ一覧になるので、キャプチャボードの音声を選び間違えにくい。
 std::vector<AudioInputDeviceEntry> ListActiveCaptureEndpoints() {
     std::vector<AudioInputDeviceEntry> devices;
 
-    winrt::com_ptr<IMMDeviceEnumerator> enumerator;
-    HRESULT hr = CoCreateInstance(
-        __uuidof(MMDeviceEnumerator),
-        nullptr,
-        CLSCTX_ALL,
-        __uuidof(IMMDeviceEnumerator),
-        enumerator.put_void());
-    if (FAILED(hr) || !enumerator) {
-        AudioLog(L"録音デバイスの列挙: デバイス列挙子を作れませんでした（%s）", FormatHresult(hr).c_str());
-        return devices;
-    }
-
-    winrt::com_ptr<IMMDeviceCollection> collection;
-    hr = enumerator->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, collection.put());
-    if (FAILED(hr) || !collection) {
+    std::vector<ds::DeviceInfo> found;
+    const HRESULT hr = ds::EnumerateDeviceCategory(CLSID_AudioInputDeviceCategory, found);
+    if (FAILED(hr)) {
         AudioLog(L"録音デバイスの列挙に失敗しました（%s）", FormatHresult(hr).c_str());
-        return devices;
     }
 
-    UINT count = 0;
-    if (FAILED(collection->GetCount(&count))) {
-        return devices;
-    }
-
-    for (UINT i = 0; i < count; ++i) {
-        winrt::com_ptr<IMMDevice> device;
-        if (FAILED(collection->Item(i, device.put())) || !device) {
-            continue;
-        }
-        LPWSTR id = nullptr;
-        if (FAILED(device->GetId(&id)) || id == nullptr) {
-            continue;
-        }
+    devices.reserve(found.size());
+    for (ds::DeviceInfo& info : found) {
         AudioInputDeviceEntry entry;
-        entry.id = id;
-        CoTaskMemFree(id);
-
-        entry.friendlyName = ReadDeviceFriendlyName(device.get());
+        entry.id = info.devicePath.empty() ? info.displayName : info.devicePath;
+        entry.friendlyName = info.friendlyName;
         if (entry.friendlyName.empty()) {
-            entry.friendlyName = L"録音デバイス " + std::to_wstring(i + 1);
+            entry.friendlyName = L"録音デバイス " + std::to_wstring(devices.size() + 1);
         }
         if (!entry.id.empty()) {
             devices.push_back(std::move(entry));

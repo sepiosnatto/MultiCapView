@@ -2,7 +2,7 @@
 //
 // ソースは 2 種類ある。
 //   - CaptureSource     … ウィンドウ（Windows.Graphics.Capture）
-//   - VideoDeviceSource … 映像キャプチャデバイス（Media Foundation。ゲーム機の USB キャプチャボード・Web カメラなど）
+//   - VideoDeviceSource … 映像キャプチャデバイス（DirectShow。ゲーム機の USB キャプチャボード・Web カメラなど）
 // App はこのインターフェースだけを通して両方を同じように扱う（描画・移動・リサイズ・
 // トリミング・補間モードはソースの種類を区別しない）。
 #pragma once

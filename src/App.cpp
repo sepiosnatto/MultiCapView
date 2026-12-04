@@ -686,6 +686,7 @@ void App::AddCaptureDevice() {
             L"映像キャプチャデバイスが見つかりませんでした。\n\n"
             L"・USB キャプチャボード（ゲーム機の HDMI 取り込みなど）や Web カメラが接続されているか確認してください。\n"
             L"・OBS など他のアプリがそのデバイスを使っていると、こちらからは開けません。\n"
+            L"・DirectShow のデバイス一覧は、AmarecTV などと同じ並びです。\n"
             L"・接続した直後は、少し待ってからもう一度試してみてください。",
             L"MultiCapView (MCV)",
             MB_OK | MB_ICONINFORMATION);
@@ -700,7 +701,7 @@ void App::AddCaptureDevice() {
     const VideoDeviceEntry entry = devices[index];
     auto source = std::make_unique<VideoDeviceSource>();
     try {
-        source->Start(entry.symbolicLink, entry.friendlyName);
+        source->Start(entry.devicePath, entry.friendlyName);
     } catch (winrt::hresult_error const& error) {
         ShowDeviceCaptureError(m_hwnd, entry, error);
         return;

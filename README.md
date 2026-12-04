@@ -4,10 +4,10 @@
 配信・録画・エンコードは行わず、「OBS のプレビュー機能（ウィンドウプロジェクター）＋ アプリ音声キャプチャだけ」
 をアプリとして独立させたようなものを目指しています（Discord の画面共有にそのまま使えます）。
 
-- 対象: Windows 10 (1903 以降) / Windows 11（音声は Windows 10 21H2 build 20348 以降 / Windows 11）
+- 対象: Windows 10 (1903 以降) / Windows 11（ウィンドウの音声は Windows 10 21H2 build 20348 以降 / Windows 11）
 - 言語: C++20
-- 構成: Win32 + Direct3D 11 + Windows.Graphics.Capture（C++/WinRT）+ Media Foundation + WASAPI
-- 外部ライブラリなし（Windows 10/11 標準 SDK のみ）
+- 構成: Win32 + Direct3D 11 + Windows.Graphics.Capture（C++/WinRT）+ DirectShow（キャプチャデバイス）+ WASAPI
+- 外部ライブラリなし（Windows 10/11 標準 SDK のみ。`qedit.h` / `qedit.lib` も不要）
 
 > このリポジトリは**プライベート**です。
 
@@ -86,24 +86,31 @@ USB キャプチャボード（ゲーム機の HDMI 取り込みなど）や Web
 ソースとして直接追加できます（メニュー **`ソース` → `キャプチャデバイスを追加...`**、`Ctrl+Shift+N`、
 キャンバスの右クリックメニューにも同じ項目があります）。
 
-- Windows 標準の **Media Foundation** でデバイスを開きます（外部ライブラリなし）。qBlank などを
-  裏で起動しておく必要はありません。
-- 接続中のデバイスを `FriendlyName`（「USB Video」など）で一覧表示し、選んだものを追加します。
-  1 台も見つからないときは、接続・他のアプリによる使用中・HDCP などの確認ポイントを日本語で案内します。
-- ネイティブのメディアタイプから **1920x1080 以下で最大の解像度・最大の FPS** を選び、出力は
-  **RGB32（メモリ上は BGRA32）** に変換して受け取ります（YUY2 / NV12 / MJPEG なども自動変換）。
+- Windows 標準の **DirectShow**（AmarecTV や qBlank と同じパイプライン）でデバイスを開きます
+  （外部ライブラリなし。`qedit.h` を使わず、SampleGrabber の定義を自前で持っています）。
+  qBlank などを裏で起動しておく必要はありません。
+- 接続中のデバイスを `CLSID_VideoInputDeviceCategory` から `FriendlyName`（「USB Video」など）で
+  一覧表示し、選んだものを追加します。1 台も見つからないときは、接続・他のアプリによる使用中・
+  HDCP などの確認ポイントを日本語で案内します。
+- デバイスのネイティブ形式から **1920x1080 以下で最大の解像度・最大の FPS** を選び、出力は
+  **RGB32（メモリ上は BGRA32）** で受け取ります（YUY2 / NV12 / RGB24 などは
+  Color Space Converter で変換、MJPEG は必要ならデコーダが入ります）。
   同じ解像度・FPS なら**非圧縮（RGB32 / YUY2 / NV12 など）を MJPEG より優先**して選びます
   （MJPEG のソフトウェアデコードぶんの遅れを避けるため。非圧縮にすると FPS が大きく落ちる
   デバイスでは、60fps の MJPEG のほうが選ばれます）。
-- **低遅延モード**（`MF_LOW_LATENCY`）でソースリーダーを開き、Media Foundation 内部の先読み
-  （フレームを溜めて均す動き）を止めています。PS5 などのゲーム画面で体感できる遅延が減ります。
-  実際に選ばれた入力形式は VS の「出力」ウィンドウに `[MCV/device] 開始: "USB Video" 1920x1080 / 入力 YUY2 → 出力 RGB32（低遅延モード）`
+- **超低遅延**: グラフを組んだあと `IMediaFilter::SetSyncSource(nullptr)` で
+  **リファレンスクロックを外して**います。レンダラのタイムスタンプ待ち・先読みがゼロになり、
+  デバイスが作ったフレームがそのまま `BufferCB` へ届きます（PS4 / PS5 などのゲーム画面で
+  体感できる遅延が、Media Foundation 版より減ります）。
+  実際に選ばれた入力形式は VS の「出力」ウィンドウに
+  `[MCV/dshow] 入力形式: YUY2 1920x1080 / 60.000 fps` `[MCV/device] 開始: "USB Video" 映像 1920x1080（行 7680 バイト / ボトムアップ）RGB32 / リファレンスクロック なし`
   のように出ます。
-- 映像の読み取りはデバイスごとの専用スレッドで行い、**常に最新のフレーム 1 枚**だけを保持します
-  （古いフレームは捨てるので、遅延が溜まりません）。フレームの受け渡しは
-  「書き込みバッファ ↔ 最新バッファ」の**ポインタ入れ替え（ダブルバッファ）**だけで、
-  ピクセルのコピーは「サンプル → バッファ」の 1 回で済ませています。描画スレッドは
-  新しいフレームが来たときだけ、ロックの外で D3D11 テクスチャへ転送します。
+- 映像は DirectShow のストリーミングスレッド（`BufferCB`）で受け取り、**常に最新のフレーム 1 枚**
+  だけを保持します（古いフレームは捨てるので、遅延が溜まりません）。DirectShow の RGB32 は
+  `biHeight` が正のとき下から上に並ぶので、その場合は行を逆順に詰め直します。
+  フレームの受け渡しは「書き込みバッファ ↔ 最新バッファ」の**ポインタ入れ替え（ダブルバッファ）**
+  だけで、ピクセルのコピーは 1 回で済ませています。描画スレッドは新しいフレームが来たときだけ、
+  ロックの外で D3D11 テクスチャへ転送します。
 - ウィンドウのソースと同じキャンバスに並ぶので、**ドラッグ移動・四隅リサイズ・トリミング（Alt+ドラッグ）・
   スケーリング補間モード 5 種類**がそのまま使えます。
 - デバイスが抜かれた・他のアプリに取られたなどで映像が来なくなると、そのソースは自動でキャンバスから外れます。
@@ -112,7 +119,9 @@ USB キャプチャボード（ゲーム機の HDMI 取り込みなど）や Web
   デバイスのソースを右クリック → **`🔊 音声入力デバイスを選ぶ`** から接続中の録音デバイスを選ぶと、
   そのソースの音声をほかのソースと一緒に加算ミックスして出力できます（`なし（ミュート）` で解除）。
   一度紐づければ、通常の **`🔊 音声を出力する` / `🔇 音声を止める`** や `M` キーで ON / OFF できます。
-  共有モード（排他にしない）で、20ms 程度の小さいバッファ・イベント駆動で読むので低遅延です。
+- 録音デバイスの一覧は **DirectShow の `CLSID_AudioInputDeviceCategory`** から作るので、
+  AmarecTV などと同じ並びになります。取り込みも DirectShow（デバイス → SampleGrabber(16bit PCM)
+  → NullRenderer、リファレンスクロックなし）なので、キャプチャボードの音声が確実に出ます。
 
 ## ビルド
 
@@ -122,6 +131,8 @@ USB キャプチャボード（ゲーム機の HDMI 取り込みなど）や Web
 - Windows 10 SDK **10.0.22621 以降**（キャプチャ枠を消す `IsBorderRequired` と
   音声の `audioclientactivationparams.h` を使用。それ以前の SDK なら、
   `src/CaptureSource.cpp` の `IsPropertyPresent` で囲んだブロックを削除すればビルドできます）
+  - DirectShow（`dshow.h` / `strmiids.lib` / `quartz.lib`）は Windows SDK に含まれるので、
+    追加のインストールは不要です（`qedit.h` / `qedit.lib` は使いません）
 - CMake 3.20 以降（Visual Studio 同梱のもので OK）
 
 ### Visual Studio で開く（おすすめ）
@@ -185,8 +196,9 @@ src/App.h, App.cpp      メインウィンドウ、メニュー、マウス操�
 src/Renderer.h, .cpp    D3D11 デバイス / スワップチェーン / シェーダー（UV 矩形つき、補間モード 5 種類）/ 描画
 src/ICaptureSource.h    ソースの共通インターフェース（ウィンドウ / キャプチャデバイス）
 src/CaptureSource.h, .cpp  Windows.Graphics.Capture による 1 ウィンドウのキャプチャ
-src/VideoDeviceSource.h, .cpp  Media Foundation による映像キャプチャデバイスの列挙・取り込み・RGB32 変換
-src/AudioMixer.h, .cpp  WASAPI プロセスループバック / 録音デバイスの取得と、既定デバイスへのミックス出力
+src/VideoDeviceSource.h, .cpp  DirectShow による映像キャプチャデバイスの列挙・取り込み（SampleGrabber → RGB32）
+src/DirectShowCommon.h, .cpp  qedit.h を使わない SampleGrabber の定義と、DirectShow の小さなヘルパー（列挙・pin・形式選択）
+src/AudioMixer.h, .cpp  WASAPI プロセスループバック / DirectShow 録音デバイスの取得と、既定デバイスへのミックス出力
 src/WindowPicker.h, .cpp   キャプチャ可能なウィンドウの列挙と選択メニュー
 ```
 
@@ -241,45 +253,52 @@ src/WindowPicker.h, .cpp   キャプチャ可能なウィンドウの列挙と�
   これらのシェーダーがコンパイルできない環境でもアプリは起動し、そのモードはバイリニアで描画します。
 - **描画ペース**: `Present(1, 0)`（VSync 待ち）でフレームレートを整え、メッセージループは `PeekMessage` で回します。
   最小化・オクルード時は `Sleep` して CPU を使いません。
-- **キャプチャデバイス**: 列挙は `MFCreateAttributes` + `MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE = MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID` で
-  `MFEnumDeviceSources` を呼び、`FriendlyName` と `SymbolicLink` を取ります（`MFStartup` / `MFShutdown` は RAII で対にしています）。
-  取り込みは `MFCreateDeviceSource`（`SymbolicLink` 指定）→ `MFCreateSourceReaderFromMediaSource`
-  （`MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING = TRUE`）で、ネイティブのメディアタイプを走査して
-  1920x1080 以下で最大の解像度・FPS を選んでから、出力を `MFVideoFormat_RGB32` に設定します。
-  作成属性（とメディアソースの属性）に `MF_LOW_LATENCY = TRUE` を渡して先読みを止めています
-  （`MF_LOW_LATENCY` は `mfapi.h` の `DEFINE_GUID` で宣言される変数なので `#ifdef` では判定できません）。
-  形式の選び方は「解像度 → 圧縮形式を 0.7 倍で評価した実効 FPS → 非圧縮優先」で、
-  選んだ形式は `[MCV/device] 入力形式を選択: YUY2 1920x1080 / 60.000 fps（非圧縮）` のようにログに出します。
-  読み取りは専用スレッド（MTA）で `ReadSample` をループし、`IMF2DBuffer::Lock2D` の pitch を見て
-  1 行ずつ密な BGRA バッファへコピーします（pitch が負のデバイス＝下から上の並びも、この時点で正しい向きに詰め直す）。
-  バッファは `m_writeBuffer`（読み取りスレッド専用）/ `m_readyBuffer`（mutex 保護の最新）/ `m_renderBuffer`（描画スレッド専用）
+- **キャプチャデバイス（映像）**: 列挙は `ICreateDevEnum::CreateClassEnumerator(CLSID_VideoInputDeviceCategory, ...)`
+  で moniker を回し、`IPropertyBag` から `FriendlyName` / `DevicePath` を読みます（`DevicePath` が開くときの ID）。
+  `qedit.h` は Windows 10/11 SDK に無いため、`ISampleGrabber` / `ISampleGrabberCB` と
+  `CLSID_SampleGrabber` / `CLSID_NullRenderer` / `IID_ISampleGrabber` / `IID_ISampleGrabberCB` は
+  `src/DirectShowCommon.h` に自前定義しています（vtable の順序・引数の型・`STDMETHODCALLTYPE` は qedit.h と同一）。
+  グラフは `IGraphBuilder` + `ICaptureGraphBuilder2` で、キャプチャピンの `IAMStreamConfig` から
+  1920x1080 以下の候補を「解像度 → 圧縮形式を 0.7 倍で評価した実効 FPS → 非圧縮優先」で選んで `SetFormat` します。
+  そのあと **デバイス → SampleGrabber（RGB32 を要求）→ NullRenderer** を `RenderStream` でつなぎます
+  （必要なら Color Space Converter や MJPEG デコーダが入る。`RenderStream` が通らないときは
+  手動で `Connect` し、直結できなければ Color Space Converter を挟む）。
+  グラフ構築後に `IMediaFilter::SetSyncSource(nullptr)` で**リファレンスクロックを外し**、
+  `SetBufferSamples(FALSE)` + `SetOneShot(FALSE)` + `SetCallback(cb, 1)` で `BufferCB` に直接フレームを受け取ります。
+  `biHeight` が正（ボトムアップ）のときは、行を逆順に詰め直してから D3D11 テクスチャへ渡します。
+  バッファは `m_writeBuffer`（ストリーミングスレッド専用）/ `m_readyBuffer`（mutex 保護の最新）/ `m_renderBuffer`（描画スレッド専用）
   の 3 枚を shared_ptr で持ち、書き込み完了時に mutex の中で `std::swap(m_writeBuffer, m_readyBuffer)` するだけ。
   描画スレッドも同様にポインタを入れ替え、重い `UpdateSubresource` はロックの外で行います
   （ロックを持つ時間とメモリコピーを最小化）。
-  停止時は `IMFSourceReader::Flush` でブロック中の `ReadSample` を解いてからスレッドを join します
-  （`Flush` は別スレッドから呼べるので、UI が固まったままになりません）。
+  グラフの構築・Run・後始末は専用スレッド（COM は MTA）で行い、停止はイベントでそのスレッドに伝えて join します
+  （`IMediaControl::Stop` はグラフのスレッドが止まるまで待つので、UI を固めません）。
+  デバイスが外れたら `IMediaEvent` の `EC_DEVICE_LOST` でソースを閉じます。
   デバイスは `TargetWindow()` が `nullptr`、`ProcessId()` が `0` を返すので、
   閉じられた判定とプロセスループバック音声は自動的にスキップされます。
-- **キャプチャデバイスの音声（録音デバイス）**: `IMMDeviceEnumerator::EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, ...)`
-  で録音デバイスを列挙し（デバイス名は `IPropertyStore` の `PKEY_Device_FriendlyName`＝
-  `{a45c254e-df1c-4efd-8020-67d146a850e0}, 14` を自前の `PROPERTYKEY` で読むので、`INITGUID` や追加ライブラリは不要）、
-  `GetDevice(id)` → `IAudioClient::Initialize(SHARED, EVENTCALLBACK | AUTOCONVERTPCM | SRC_DEFAULT_QUALITY, 200000, 0, ...)` で開きます。
-  エンジン側の変換を受け付けないデバイスは、`GetMixFormat` の形式（float32 / 16bit PCM）で開いて
-  **こちら側でチャンネル数（モノラルは複製）とサンプリング周波数（線形補間）を変換**してからリングへ積みます。
-  `AudioMixer` は「プロセスルックバック（PID）」と「録音デバイス（エンドポイント ID）」を
+- **キャプチャデバイスの音声（録音デバイス）**: 一覧は DirectShow の `CLSID_AudioInputDeviceCategory`
+  で列挙します（AmarecTV と同じ並び）。取り込みも
+  **デバイス → SampleGrabber（16bit PCM）→ NullRenderer** のグラフで、映像と同じくリファレンスクロックを外しています。
+  キャプチャピンの `IAMStreamConfig` から 16bit PCM の候補（出力と同じレート・チャンネルを優先）を選んで `SetFormat` し、
+  つながらないデバイスでは形式指定を外して受け取り、**こちら側でチャンネル数（モノラルは複製）と
+  サンプリング周波数（線形補間）を出力フォーマットへ変換**してからリングへ積みます。
+  16bit PCM 以外（float32 / 8bit / 32bit PCM）も受け取れるようにしてあり、
+  対応できない形式は理由をダイアログで伝えます。
+  `AudioMixer` は「プロセスルックバック（PID）」と「録音デバイス（`DevicePath`）」を
   `SourceRef` で区別して同じ ID 空間で管理し、1 つのミックス出力へ加算するので、
   ゲーム機の音とウィンドウの音を同時に鳴らせます（同じ PID / 同じデバイスは 1 本を共有）。
 
 ## 既知の制限
 
-- **音声の取得は Windows 10 21H2（ビルド 20348）以降 / Windows 11 のみ**です。
-  使えない環境でも映像キャプチャはそのまま動き、音声を ON にしたときに理由のダイアログが出ます。
+- **音声の取得は Windows 10 21H2（ビルド 20348）以降 / Windows 11 のみ**です（ウィンドウの音声。
+  プロセスループバックの API を使うため）。使えない環境でも映像キャプチャはそのまま動き、
+  音声を ON にしたときに理由のダイアログが出ます。
+  DirectShow の録音デバイス（キャプチャボードの音声）はこの制限の対象外です。
 - 音声は「アプリ（プロセス）単位」です。同じプロセスの別ウィンドウを分けて音を出すことはできません
   （同じプロセスのウィンドウは 1 本のキャプチャを共有します）。
 - 音声の開始には数百 ms かかることがあります（映像はそのまま流れます）。
 - 出力デバイスを切り替えたり抜き差ししたりすると、そのあとの音声出力は止まります。
   その場合は一度音声を OFF / ON し直してください（自動復帰はしません）。
-- 映像と音声の遅延合わせ（`SystemRelativeTime` と QPC の同期）はまだしていません。
+- 映像と音声の遅延合わせ（DirectShow のタイムスタンプと QPC の同期）はまだしていません。
   数十 ms 程度のずれが気になる場合はロードマップ 1 の続きとして対応します。
 - 管理者として実行しているウィンドウを映すには、MCV も管理者として実行する必要があります。
 - 保護されたコンテンツ（DRM のかかった動画など）は黒（または取得失敗）になります。
@@ -295,12 +314,14 @@ src/WindowPicker.h, .cpp   キャプチャ可能なウィンドウの列挙と�
 - デバイスの解像度は 1920x1080 以下を優先します（4K しか出せないデバイスは、小さいほうの形式で開きます）。
 - 1 台のデバイスを複数のソースとして同時に開くことはできません（2 つ目は「使用中」で失敗します）。
   OBS など他のアプリがそのデバイスを使っている間も開けません。
-- キャプチャデバイスの音声は、Windows の**録音デバイス**として見えているものを共有モードで読みます。
-  デバイスによっては映像（Media Foundation）と音声（WASAPI）で別のエンドポイントになるため、
+- キャプチャデバイスの音声は、Windows の**録音デバイス**として見えているものを DirectShow で読みます。
+  デバイスによっては映像と音声で別のデバイス（moniker）になるため、
   右クリック → `🔊 音声入力デバイスを選ぶ` から正しいものを選んでください。
   録音デバイスには「マイク（Realtek など）」も並ぶので、キャプチャボード側（`デジタル オーディオ インターフェイス` など）を選びます。
 - 録音デバイスを排他で開いているアプリ（一部のゲームボイスチャットなど）があると、音声を取れないことがあります
-  （その場合は理由のダイアログが出ます）。
+  （その場合は理由のダイアログが出ます）。AmarecTV などが同じデバイスを開いている間も取れません。
+- キャプチャデバイスの音声は、OBS など他のアプリと**同時には使えない**ことがあります
+  （DirectShow の録音デバイスは共有モードで開きますが、ドライバによっては排他になります）。
 - 録音デバイスを選び直したときは、キャプチャを開き直します（音声が一瞬途切れます）。
 - HDCP などで保護された映像（一部のゲーム機・BD プレーヤーの HDMI 出力）は、キャプチャボード側で黒くなります。
 - デバイスを抜き差しすると、そのソースは自動でキャンバスから外れます（挿し直したら追加し直してください）。
@@ -308,8 +329,8 @@ src/WindowPicker.h, .cpp   キャプチャ可能なウィンドウの列挙と�
 ## ロードマップ
 
 1. ~~音声~~ / ~~ソースごとのトリミング~~ （第 2 段階で実装済み）
-   - 次: 映像と音声の遅延合わせ（`SystemRelativeTime` と QPC）、ソースごとの音量スライダー。
-   - ~~次: キャプチャデバイスの音声（音声キャプチャデバイスを別途開く）~~ （録音デバイスの紐づけで実装済み）
+   - 次: 映像と音声の遅延合わせ（DirectShow のタイムスタンプと QPC）、ソースごとの音量スライダー。
+   - ~~次: キャプチャデバイスの音声（音声キャプチャデバイスを別途開く）~~ （DirectShow の録音デバイスで実装済み）
    - 次: 映像と音声の同期（キャプチャデバイスの音声と映像のずれを詰める）。
 2. レイアウトの保存 / 読み込み（配置・トリミング・音声の状態）、ウィンドウごとのプリセット。
 3. 枠へのスナップ、等間隔整列、アスペクト比の「合わせる / 引き伸ばす」切り替え。

@@ -1,36 +1,31 @@
-// MultiCapView (MCV) - 映像キャプチャデバイス（Media Foundation）のソース
+// MultiCapView (MCV) - 映像キャプチャデバイス（DirectShow）のソース
 //
 // USB キャプチャボード（ゲーム機の HDMI 取り込みなど）や Web カメラを、
-// Windows 標準の Media Foundation で直接開いて映像を取り出す。
-// 外部ライブラリは使わない（Windows SDK の mfplat / mf / mfreadwrite / mfuuid のみ）。
+// AmarecTV や qBlank と同じ DirectShow のパイプラインで開いて映像を取り出す。
+// 外部ライブラリは使わない（Windows SDK の strmiids / quartz のみ）。
 //
-//   EnumerateVideoCaptureDevices … 接続中のデバイスの FriendlyName / SymbolicLink を列挙
+//   EnumerateVideoCaptureDevices … CLSID_VideoInputDeviceCategory のデバイスを列挙
 //   VideoDeviceSource            … 1 台のデバイスを開き、専用スレッドで最新フレームを保持
 //
-// Media Foundation のビデオプロセッサに RGB32（メモリ上は BGRA32）へ変換させ、
-// 描画スレッドで D3D11 のテクスチャ（DXGI_FORMAT_B8G8R8A8_UNORM）へコピーするので、
-// ウィンドウのソースと同じくトリミング・補間モードがそのまま効く。
+//  デバイス（IAMStreamConfig で選んだネイティブ形式）
+//    → SampleGrabber（RGB32 を要求。色変換が必要なら Color Space Converter を挟む）
+//    → NullRenderer
 //
 // 遅延を減らすための作り:
-//   - ソースリーダーを MF_LOW_LATENCY で開き、Media Foundation 内部の先読みを止める
-//   - 非圧縮のネイティブ形式（YUY2 / NV12 / RGB32 など）を、同じ解像度・FPS なら
-//     圧縮形式（MJPEG など）より優先して選ぶ（ソフトウェアデコードの遅れを避ける）
+//   - IMediaFilter::SetSyncSource(nullptr) でリファレンスクロックを外す。レンダラの
+//     タイムスタンプ待ち・先読みがゼロになり、届いたフレームがすぐ BufferCB へ来る
+//   - ネイティブ形式は 1920x1080 以下で「最大の解像度 → 最大 FPS → 非圧縮優先」で選ぶ
+//     （MJPEG はソフトウェアデコードのぶん遅れるので、同条件なら非圧縮を優先）
 //   - フレームの受け渡しは「書き込みバッファ ↔ 最新バッファ」のポインタ入れ替えだけにして、
-//     コピーはサンプル → 書き込みバッファの 1 回で済ませる
+//     コピーは SampleGrabber のバッファ → 書き込みバッファの 1 回で済ませる
+//   - DirectShow の RGB32 は biHeight が正のとき下から上に並ぶので、行を逆順に詰め直す
 #pragma once
 
+#include "DirectShowCommon.h"
 #include "ICaptureSource.h"
 
-// Media Foundation の型（IMFMediaSource / IMFSourceReader / IMFSample など）を
-// 完全型としてこのヘッダー内で使うため、ここで明示的にインクルードする。
-// メンバに winrt::com_ptr<IMFSourceReader> を持つと、このヘッダーを読むすべての
-// 翻訳単位で com_ptr の解放処理（unconditional_release_ref）が実体化されるので、
-// 前方宣言だけだと C2027（認識できない型）になる。
-#include <mfapi.h>
-#include <mfidl.h>
-#include <mfreadwrite.h>
-
 #include <atomic>
+#include <condition_variable>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -40,10 +35,11 @@ namespace mcv {
 // 接続中の映像キャプチャデバイス 1 台ぶんの情報。
 struct VideoDeviceEntry {
     std::wstring friendlyName; // メニューに出す名前（「USB Video」など）
-    std::wstring symbolicLink; // デバイスを開くための一意な ID
+    std::wstring devicePath;   // デバイスを開くための ID（DevicePath。無ければ DisplayName）
+    std::wstring displayName;  // IMoniker::GetDisplayName（一意な名前）
 };
 
-// Media Foundation を初期化して、接続中の全ビデオキャプチャデバイスを列挙する。
+// 接続中のすべてのビデオキャプチャデバイスを列挙する。
 // 失敗・0 台のときは空の配列を返す（理由は OutputDebugStringW に出す）。
 std::vector<VideoDeviceEntry> EnumerateVideoCaptureDevices();
 
@@ -57,8 +53,8 @@ public:
     ~VideoDeviceSource() override;
 
     // 失敗すると winrt::hresult_error を投げる（呼び出し側がメッセージを出す）。
-    // Open が返った時点で最初のフレームを待っている状態になっている。
-    void Start(std::wstring const& symbolicLink, std::wstring title);
+    // Open が返った時点でグラフは実行中（最初のフレームを待っている状態）になっている。
+    void Start(std::wstring const& devicePath, std::wstring title);
 
     void Stop() override;
 
@@ -72,9 +68,13 @@ public:
     ID3D11ShaderResourceView* AcquireLatest(ID3D11DeviceContext* context, ID3D11Device* device) override;
 
 private:
+    // SampleGrabber の BufferCB を受け取るコールバック（GrabberCallback の実体は .cpp）。
+    // これを作ることで、DirectShow のストリーミングスレッドから直接フレームを受け取れる。
+    class GrabberCallback;
+
     // 1 枚ぶんのフレーム（密に詰めた BGRA = 幅 * 4 バイト × 高さ）。
-    // 読み取りスレッドと描画スレッドは shared_ptr を入れ替えるだけで受け渡すので、
-    // ピクセルのコピーは「サンプル → 書き込みバッファ」の 1 回だけになる。
+    // ストリーミングスレッドと描画スレッドは shared_ptr を入れ替えるだけで受け渡すので、
+    // ピクセルのコピーは「SampleGrabber のバッファ → 書き込みバッファ」の 1 回だけになる。
     struct FrameBuffer {
         std::vector<uint8_t> pixels;
         int width = 0;
@@ -82,37 +82,54 @@ private:
         uint64_t serial = 0; // 新しいフレームほど大きい（0 は「まだ何も入っていない」）
     };
 
-    // デバイスを開き、ネイティブのメディアタイプを選んで RGB32 出力に設定する。
-    // Media Foundation の初期化（MFStartup）もここで行う。
+    // ワーカースレッド（COM を MTA で初期化し、グラフの構築 → 実行 → 後始末までを担う）。
+    void WorkerThread();
+
+    // デバイスを開き、形式を選んでグラフ（SampleGrabber まで）を組み立てる。
     HRESULT OpenDevice();
-    void ReleaseReader();
+    HRESULT ConnectGrabber(IPin* capturePin);
+    void CloseGraph();
+    void PumpGraphEvents();
 
-    // 読み取りスレッド本体。ReadSample をループして最新フレームを更新する。
-    void ReadLoopThread();
-    void ReadLoop();
+    // BufferCB から呼ばれる。1 枚を書き込みバッファへ詰めて、最新バッファと入れ替える。
+    void OnVideoBuffer(BYTE const* buffer, long length);
 
-    // サンプル 1 個を、ストライドを詰めた BGRA の書き込みバッファへコピーし、
-    // 完了したら最新バッファと入れ替える（ポインタの入れ替えだけ）。
-    bool CopyFrameFromSample(IMFSample* sample, int width, int height);
+    void PublishInit(HRESULT result, std::wstring message);
+    HRESULT FailOpen(HRESULT result, std::wstring message);
 
-    // CURRENTMEDIATYPECHANGED のときに、実際の出力サイズを取り直す。
-    void UpdateFrameSizeFromReader();
-
-    std::wstring m_symbolicLink;
+    std::wstring m_devicePath;
     std::wstring m_title;
+    std::wstring m_sourceName; // デバイスの FriendlyName（ログ用）
 
-    winrt::com_ptr<IMFMediaSource> m_mediaSource;
-    winrt::com_ptr<IMFSourceReader> m_reader;
-    std::mutex m_readerMutex; // m_reader / m_mediaSource は Stop の Flush と読み取りスレッドで共有
+    // --- DirectShow グラフ（ワーカースレッドだけが触る） ---
+    winrt::com_ptr<IGraphBuilder> m_graph;
+    winrt::com_ptr<ICaptureGraphBuilder2> m_builder;
+    winrt::com_ptr<IMediaControl> m_control;
+    winrt::com_ptr<IMediaEvent> m_event;
+    winrt::com_ptr<IBaseFilter> m_sourceFilter;
+    winrt::com_ptr<IBaseFilter> m_grabberFilter;
+    winrt::com_ptr<ISampleGrabber> m_grabber;
+    winrt::com_ptr<IBaseFilter> m_nullRenderer;
+    winrt::com_ptr<ISampleGrabberCB> m_callback; // コールバックを生かしておく参照
+    GrabberCallback* m_callbackRaw = nullptr;    // Detach 用（Stop 中に呼ばれても安全にする）
 
     std::thread m_thread;
     HANDLE m_stopEvent = nullptr;
 
-    bool m_mfStarted = false; // MFStartup したか（Start / Stop は UI スレッドだけが触る）
+    // Start がグラフの準備完了（または失敗）を待つための受け渡し。
+    std::mutex m_initMutex;
+    std::condition_variable m_initCv;
+    bool m_initDone = false;
+    HRESULT m_initResult = E_FAIL;
+    std::wstring m_initMessage;
+
+    // 入力フレームの並び（ワーカースレッドがグラフ構築時に決める。実行中は変わらない）
+    int m_stride = 0;
+    bool m_bottomUp = false;
 
     mutable std::mutex m_mutex;
     // ダブルバッファ（ポインタスワップ方式）。
-    //   m_writeBuffer  … 読み取りスレッド専用。ここに 1 回だけ書き込む
+    //   m_writeBuffer  … ストリーミングスレッド専用。ここに 1 回だけ書き込む
     //   m_readyBuffer  … m_mutex で守る。最新フレーム（書き込み完了後にスワップで入る）
     //   m_renderBuffer … 描画スレッド専用。ロックの外でアップロードするフレーム
     //   m_spareBuffer  … 使い終わったバッファを戻しておく場所（毎フレームの確保を避ける）
@@ -136,7 +153,6 @@ private:
 
     // 切り分け用のカウンタ（OutputDebugStringW に出す）
     std::atomic<uint64_t> m_framesRead{ 0 };
-    std::atomic<uint64_t> m_readFailures{ 0 };
     std::atomic<uint64_t> m_copyFailures{ 0 };
     uint64_t m_acquireCalls = 0; // 描画スレッドだけが触る
 };

@@ -7,20 +7,20 @@ namespace mcv {
 
 // Windows の「録音デバイス」（USB キャプチャボードの音声入力など）1 台ぶんの情報。
 struct AudioInputDeviceEntry {
-    std::wstring id;           // IMMDevice::GetId のエンドポイント ID
+    std::wstring id;           // DirectShow の DevicePath（無ければ DisplayName）
     std::wstring friendlyName; // 「デジタル オーディオ インターフェイス (USB ...)」など
 };
 
-// 接続中の録音デバイス（eCapture / DEVICE_STATE_ACTIVE）を列挙する。
-// 失敗・0 台のときは空の配列を返す（理由は OutputDebugStringW に出す）。
+// 接続中の録音デバイスを DirectShow の CLSID_AudioInputDeviceCategory で列挙する
+// （AmarecTV などと同じ一覧）。失敗・0 台のときは空の配列を返す（理由は OutputDebugStringW に出す）。
 std::vector<AudioInputDeviceEntry> EnumerateAudioInputDevices();
 
 // 音声を加算ミックスして既定の出力デバイスへ流す。
 //
 // - ウィンドウ（アプリ）のソース: そのアプリの音だけを WASAPI プロセスループバックで取り出す
 //   （ActivateAudioInterfaceAsync + VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK。Windows 10 21H2 / 11）
-// - キャプチャデバイスのソース: 紐づけた録音デバイスを WASAPI 共有モードで開いて取り出す
-//   （排他にしないので、他のアプリと同時に使える）
+// - キャプチャデバイスのソース: 紐づけた録音デバイスを DirectShow（デバイス → SampleGrabber
+//   → NullRenderer、リファレンスクロックなし）で開いて取り出す
 // - どちらの音声も 1 つのミキサー出力で加算ミックス + ソフトクリップして再生する
 //
 // 音声まわりが使えなくてもアプリ本体（映像キャプチャ）は止めない。失敗は AddSource /
@@ -42,7 +42,7 @@ public:
     // 戻り値は RemoveSource に渡す ID（0 は失敗）。
     uint64_t AddSource(DWORD processId, std::wstring& errorText);
 
-    // 録音デバイス（エンドポイント ID）の音声を取り込む。同じ ID を複数回呼ぶと 1 本を共有する。
+    // 録音デバイス（DirectShow の DevicePath）の音声を取り込む。同じ ID を複数回呼ぶと 1 本を共有する。
     // 戻り値は RemoveSource に渡す ID（0 は失敗）。
     uint64_t AddInputSource(std::wstring const& endpointId, std::wstring& errorText);
 
