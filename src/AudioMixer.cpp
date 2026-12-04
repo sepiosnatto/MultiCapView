@@ -686,6 +686,17 @@ private:
             return;
         }
 
+        // Run 直後の実際のグラフ状態（Paused / Stopped のまま止まっていないか）。
+        // 「受信 0.0 KB」の切り分け用で、挙動には影響しない。
+        if (m_control) {
+            FILTER_STATE graphState = State_Stopped;
+            const HRESULT stateResult = m_control->GetState(200, reinterpret_cast<OAFilterState*>(&graphState));
+            AudioLog(
+                L"録音デバイスのグラフ状態（Run 直後）: %s（GetState=%s）",
+                FilterStateName(graphState),
+                FormatHresult(stateResult).c_str());
+        }
+
         AudioLog(
             L"録音デバイスのキャプチャ開始: %s, %u ch / %lu Hz / %u bit → %u ch / %lu Hz%s",
             m_sourceName.empty() ? m_devicePath.c_str() : m_sourceName.c_str(),
@@ -699,6 +710,11 @@ private:
         m_running.store(true);
         PublishReady(std::wstring());
 
+        // 起動から 1 秒経っても音声データが届かないとき、その旨を 1 回だけログに出す
+        // （グラフは動いているのに 0 バイトのまま、という状態を早く気付けるように）。
+        const auto runStartedAt = std::chrono::steady_clock::now();
+        bool warnedNoData = false;
+
         while (!m_stop.load() && !m_closed.load()) {
             const DWORD waitResult = WaitForSingleObject(m_stopEvent, 50);
             if (waitResult == WAIT_FAILED) {
@@ -706,6 +722,16 @@ private:
             }
             if (waitResult == WAIT_OBJECT_0) {
                 break;
+            }
+            if (!warnedNoData) {
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - runStartedAt);
+                if (elapsed.count() >= 1000 && m_bytesReceived.load() == 0) {
+                    warnedNoData = true;
+                    AudioLog(
+                        L"録音デバイスから起動後 1 秒たっても音声データが届きません（受信 0.0 KB のまま）。"
+                        L"グラフ状態・入力ミキサー・音声形式のログを確認してください。");
+                }
             }
             PumpGraphEvents();
         }
@@ -737,6 +763,254 @@ private:
         AudioLog(L"%s（%s）", message.c_str(), FormatHresult(hr).c_str());
         m_openMessage = std::move(message);
         return FAILED(hr) ? hr : E_FAIL;
+    }
+
+    // ------------------------------------------------------------------
+    // 録音デバイスの入力まわりの診断（AmarecTV では音が出るのに、このアプリでは
+    // 「受信 0.0 KB」になる現象の切り分け用。挙動は変えず、状態をログに出すだけ）
+    // ------------------------------------------------------------------
+
+    // ピンの名前（PIN_INFO.achName）。取れないときは「(名前なし)」。
+    static std::wstring PinDisplayName(IPin* pin) {
+        if (pin == nullptr) {
+            return L"(ピンなし)";
+        }
+        PIN_INFO info{};
+        std::wstring name;
+        if (SUCCEEDED(pin->QueryPinInfo(&info))) {
+            name = info.achName;
+            if (info.pFilter != nullptr) {
+                info.pFilter->Release();
+            }
+        }
+        if (name.empty()) {
+            name = L"(名前なし)";
+        }
+        return name;
+    }
+
+    // 音声形式 1 つをログ用の 1 行にする。
+    static std::wstring FormatDescription(WAVEFORMATEX const& format) {
+        wchar_t const* tag = L"PCM";
+        if (format.wFormatTag == WAVE_FORMAT_IEEE_FLOAT) {
+            tag = L"float";
+        } else if (format.wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
+            tag = L"extensible";
+        }
+        wchar_t buffer[128]{};
+        swprintf_s(
+            buffer,
+            L"%u ch / %lu Hz / %u bit（%s, %lu bytes/秒）",
+            static_cast<unsigned>(format.nChannels),
+            static_cast<unsigned long>(format.nSamplesPerSec),
+            static_cast<unsigned>(format.wBitsPerSample),
+            tag,
+            static_cast<unsigned long>(format.nAvgBytesPerSec));
+        return buffer;
+    }
+
+    // 2 つの音声形式が同じか（SetFormat で形式が変わったかを言うため）。
+    static bool IsSameAudioFormat(WAVEFORMATEX const& a, WAVEFORMATEX const& b) {
+        return a.wFormatTag == b.wFormatTag &&
+            a.nChannels == b.nChannels &&
+            a.nSamplesPerSec == b.nSamplesPerSec &&
+            a.wBitsPerSample == b.wBitsPerSample;
+    }
+
+    // FILTER_STATE を読める名前にする。
+    static wchar_t const* FilterStateName(FILTER_STATE state) {
+        switch (state) {
+        case State_Running: return L"Running（再生中）";
+        case State_Paused: return L"Paused（一時停止）";
+        case State_Stopped: return L"Stopped（停止）";
+        default: break;
+        }
+        return L"不明";
+    }
+
+    // IAMCrossbar の PhysicalConnectorType（PhysConn_*）を読める名前にする。
+    static std::wstring PhysicalConnectorName(long type) {
+        switch (static_cast<int>(type)) {
+        case PhysConn_Audio_Tuner: return L"オーディオ チューナー";
+        case PhysConn_Audio_Line: return L"オーディオ ライン入力";
+        case PhysConn_Audio_Mic: return L"オーディオ マイク入力";
+        case PhysConn_Audio_AESDigital: return L"オーディオ AES/EBU";
+        case PhysConn_Audio_SPDIFDigital: return L"オーディオ S/PDIF";
+        case PhysConn_Audio_AUX: return L"オーディオ AUX";
+        case PhysConn_Audio_USB: return L"オーディオ USB";
+        case PhysConn_Audio_AudioDecoder: return L"オーディオ デコーダー出力";
+        case PhysConn_Video_Tuner: return L"映像 チューナー";
+        case PhysConn_Video_Composite: return L"映像 コンポジット";
+        case PhysConn_Video_SVideo: return L"映像 S 端子";
+        case PhysConn_Video_USB: return L"映像 USB";
+        default: break;
+        }
+        wchar_t buffer[32]{};
+        swprintf_s(buffer, L"種類 %ld", type);
+        return buffer;
+    }
+
+    // IAMAudioInputMixer 1 つ分の状態を読み、有効化（put_Enable(TRUE)）と
+    // ミックスレベル 1.0 を設定して、前後の状態と結果をログに出す。
+    // デバイスによっては実装されていないメソッドもあり、失敗しても投げずにログだけ残す。
+    void EnableOneMixer(IAMAudioInputMixer* mixer, wchar_t const* target) {
+        if (mixer == nullptr) {
+            return;
+        }
+
+        BOOL enabledBefore = FALSE;
+        const HRESULT getEnableResult = mixer->get_Enable(&enabledBefore);
+        double levelBefore = 0.0;
+        const HRESULT getLevelResult = mixer->get_MixLevel(&levelBefore);
+        const HRESULT enableResult = mixer->put_Enable(TRUE);
+        const HRESULT levelResult = mixer->put_MixLevel(1.0);
+
+        wchar_t enabledText[16]{};
+        if (FAILED(getEnableResult)) {
+            swprintf_s(enabledText, L"不明");
+        } else {
+            swprintf_s(enabledText, enabledBefore ? L"はい" : L"いいえ");
+        }
+        wchar_t levelText[32]{};
+        if (FAILED(getLevelResult)) {
+            swprintf_s(levelText, L"不明");
+        } else {
+            swprintf_s(levelText, L"%.2f", levelBefore);
+        }
+
+        AudioLog(
+            L"録音デバイスの入力ミキサー（%s）: 元は 有効=%s / レベル=%s → put_Enable(TRUE)=%s / put_MixLevel(1.0)=%s",
+            target,
+            enabledText,
+            levelText,
+            FormatHresult(enableResult).c_str(),
+            FormatHresult(levelResult).c_str());
+    }
+
+    // 録音デバイスの入力ピン（とフィルタ本体）が持つ IAMAudioInputMixer を有効にする。
+    //
+    // アナログ系の録音デバイスは、入力ピンが既定で無効・ミックスレベル 0 のことがあり、
+    // そのまま繋ぐとグラフは動いても音声が 1 バイトも来ない（受信 0.0 KB）ことがある。
+    // AmarecTV はこの有効化まで行っているため同じデバイスでも音が出る、という切り分けのため。
+    // IAMAudioInputMixer を持たないデバイス（USB Audio Class など）は、そのまま続行する。
+    // あわせて、ピンの一覧（名前・方向・持っているインターフェース）も 1 行ずつログに出す。
+    void EnableAudioInputPins(IBaseFilter* sourceFilter) {
+        if (sourceFilter == nullptr) {
+            return;
+        }
+
+        winrt::com_ptr<IEnumPins> enumPins;
+        HRESULT hr = sourceFilter->EnumPins(enumPins.put());
+        if (FAILED(hr) || !enumPins) {
+            AudioLog(L"録音デバイスのピンを列挙できませんでした（%s）", FormatHresult(hr).c_str());
+            return;
+        }
+
+        int pinIndex = 0;
+        int inputPinCount = 0;
+        int mixerPinCount = 0;
+        winrt::com_ptr<IPin> pin;
+        while (enumPins->Next(1, pin.put(), nullptr) == S_OK) {
+            PIN_DIRECTION direction = PINDIR_OUTPUT;
+            const HRESULT directionResult = pin->QueryDirection(&direction);
+            const bool isInput = SUCCEEDED(directionResult) && direction == PINDIR_INPUT;
+            if (isInput) {
+                ++inputPinCount;
+            }
+            const std::wstring pinName = PinDisplayName(pin.get());
+
+            winrt::com_ptr<IAMStreamConfig> streamConfig;
+            const bool hasStreamConfig =
+                SUCCEEDED(pin->QueryInterface(IID_IAMStreamConfig, streamConfig.put_void())) && streamConfig;
+            winrt::com_ptr<IAMAudioInputMixer> pinMixer;
+            const HRESULT pinMixerResult = pin->QueryInterface(IID_IAMAudioInputMixer, pinMixer.put_void());
+            const bool hasPinMixer = SUCCEEDED(pinMixerResult) && pinMixer;
+
+            AudioLog(
+                L"録音デバイスのピン[%d]: 「%s」 %s%s%s",
+                pinIndex,
+                pinName.c_str(),
+                isInput ? L"入力" : L"出力",
+                hasStreamConfig ? L" / IAMStreamConfig" : L"",
+                hasPinMixer ? L" / IAMAudioInputMixer" : L"");
+
+            // 入力ピンのミキサーを有効にする（出力ピンのは触らない）。
+            if (isInput && hasPinMixer) {
+                EnableOneMixer(pinMixer.get(), pinName.c_str());
+                ++mixerPinCount;
+            }
+
+            pin = nullptr; // 次のピンのために解放する
+            ++pinIndex;
+        }
+
+        // フィルタ本体のミキサー（複数の入力をまとめた全体の設定）。
+        winrt::com_ptr<IAMAudioInputMixer> filterMixer;
+        if (SUCCEEDED(sourceFilter->QueryInterface(IID_IAMAudioInputMixer, filterMixer.put_void())) && filterMixer) {
+            EnableOneMixer(filterMixer.get(), L"フィルタ本体");
+        } else {
+            AudioLog(L"録音デバイスのフィルタ本体に IAMAudioInputMixer はありません。");
+        }
+
+        AudioLog(
+            L"録音デバイスの入力ミキサー: 入力ピン %d 本 / うち IAMAudioInputMixer を有効化したもの %d 本",
+            inputPinCount,
+            mixerPinCount);
+    }
+
+    // 上流に IAMCrossbar（入力の切替）があれば、どの入力がどの出力に繋がっているかをログに出す。
+    // アナログ系のキャプチャは、この切替が入っていないと音声が来ないことがある。
+    void LogCrossbarRouting() {
+        if (!m_sourceFilter) {
+            return;
+        }
+
+        // フィルタ本体が持っている場合 → 上流のフィルタから探す場合、の順に見る
+        // （FindInterface(LOOK_UPSTREAM_ONLY) は「フィルタ自身」は探さないため）。
+        winrt::com_ptr<IAMCrossbar> crossbar;
+        HRESULT hr = m_sourceFilter->QueryInterface(IID_IAMCrossbar, crossbar.put_void());
+        if (FAILED(hr) || !crossbar) {
+            crossbar = nullptr;
+            hr = m_builder
+                ? m_builder->FindInterface(
+                    &LOOK_UPSTREAM_ONLY, nullptr, m_sourceFilter.get(), IID_IAMCrossbar, crossbar.put_void())
+                : E_NOINTERFACE;
+        }
+        if (FAILED(hr) || !crossbar) {
+            AudioLog(L"録音デバイスに IAMCrossbar（入力の切替）はありません（%s）", FormatHresult(hr).c_str());
+            return;
+        }
+
+        long outputCount = 0;
+        long inputCount = 0;
+        hr = crossbar->get_PinCounts(&outputCount, &inputCount);
+        if (FAILED(hr)) {
+            AudioLog(L"録音デバイスの IAMCrossbar のピン数を取得できませんでした（%s）", FormatHresult(hr).c_str());
+            return;
+        }
+
+        AudioLog(L"録音デバイスに IAMCrossbar があります（出力 %ld / 入力 %ld）", outputCount, inputCount);
+        for (long outputIndex = 0; outputIndex < outputCount; ++outputIndex) {
+            long outputRelated = -1;
+            long outputType = 0;
+            crossbar->get_CrossbarPinInfo(FALSE, outputIndex, &outputRelated, &outputType);
+
+            long routedInput = -1;
+            const HRESULT routeResult = crossbar->get_IsRoutedTo(outputIndex, &routedInput);
+
+            std::wstring line = L"録音デバイスの IAMCrossbar 出力 " + std::to_wstring(outputIndex) +
+                L"（" + PhysicalConnectorName(outputType) + L"）";
+            if (SUCCEEDED(routeResult) && routedInput >= 0) {
+                long inputRelated = -1;
+                long inputType = 0;
+                crossbar->get_CrossbarPinInfo(TRUE, routedInput, &inputRelated, &inputType);
+                line += L" ← 入力 " + std::to_wstring(routedInput) +
+                    L"（" + PhysicalConnectorName(inputType) + L"）";
+            } else {
+                line += L" ← どの入力にも繋がっていません（" + FormatHresult(routeResult) + L"）";
+            }
+            AudioLog(L"%s", line.c_str());
+        }
     }
 
     // グラフ（デバイス → SampleGrabber → NullRenderer）を組み立てる。
@@ -790,6 +1064,12 @@ private:
         if (FAILED(hr) || !capturePin) {
             return Fail(E_FAIL, L"この録音デバイスに音声の出力ピンがありません");
         }
+
+        // 3.5) 録音デバイスの入力ピン（IAMAudioInputMixer）を有効にする。
+        //      入力が無効・ミックスレベル 0 のままだと、グラフは動いても音声が 0 バイトのままになる。
+        //      あわせてピン一覧と上流の IAMCrossbar のルーティングをログに出す。
+        EnableAudioInputPins(m_sourceFilter.get());
+        LogCrossbarRouting();
 
         // 4) 16bit PCM（出力に近いレート・チャンネル）を要求する。通らなければ既定のまま。
         const bool formatSet = SelectAndSetAudioFormat(capturePin.get(), m_targetRate, m_targetChannels, m_chosenFormat);
@@ -847,6 +1127,9 @@ private:
         if (FAILED(hr)) {
             return Fail(hr, L"録音デバイスの音声を SampleGrabber へ接続できませんでした");
         }
+        AudioLog(
+            L"録音デバイスの接続ルート: %s",
+            m_connectRoute.empty() ? L"不明" : m_connectRoute.c_str());
 
         // 8) コールバック（参照カウント 1 を m_callback が持ち、SetCallback がさらに 1 つ持つ）
         auto* callback = new (std::nothrow) GrabberCallback(this);
@@ -906,14 +1189,17 @@ private:
             m_grabberFilter.get(),
             m_nullRenderer.get());
         if (SUCCEEDED(hr)) {
+            m_connectRoute = L"RenderStream（カテゴリ PIN_CATEGORY_CAPTURE 指定）";
             return S_OK;
         }
         AudioLog(L"RenderStream に失敗（%s）。手動で接続します。", FormatHresult(hr).c_str());
 
         hr = ConnectManually(capturePin);
         if (SUCCEEDED(hr)) {
+            m_connectRoute = L"ConnectManually（デバイス → SampleGrabber → NullRenderer を手動接続）";
             return S_OK;
         }
+        AudioLog(L"手動接続にも失敗（%s）。形式の指定を外して再挑戦します。", FormatHresult(hr).c_str());
 
         // 形式を問わず受け取って、こちら側で変換する（SampleGrabber の指定を外して再挑戦）。
         AM_MEDIA_TYPE wildcard{};
@@ -929,12 +1215,16 @@ private:
                 m_grabberFilter.get(),
                 m_nullRenderer.get());
             if (SUCCEEDED(hr)) {
+                m_connectRoute = L"RenderStream（SampleGrabber の形式指定なし）";
                 return S_OK;
             }
             hr = ConnectManually(capturePin);
             if (SUCCEEDED(hr)) {
+                m_connectRoute = L"ConnectManually（SampleGrabber の形式指定なし）";
                 return S_OK;
             }
+        } else {
+            AudioLog(L"SampleGrabber の形式指定を外せませんでした。");
         }
 
         return hr;
@@ -1061,15 +1351,30 @@ private:
         if (!pin) {
             return false;
         }
+
+        // 形式を「変えたかどうか」を後でログに出すため、指定前の形式（ピンが名乗っている既定）を読む。
+        // MS2109 / MiraBox 系の USB キャプチャは、SetFormat で形式を変えると無音になることがあるので、
+        // 実際に変わったかをログで確かめられるようにする。
+        WAVEFORMATEX before{};
+        const bool hasBefore = ReadPreferredFormat(pin, before);
+        if (hasBefore) {
+            AudioLog(L"録音デバイスの指定前の音声形式: %s", FormatDescription(before).c_str());
+        } else {
+            AudioLog(L"録音デバイスの指定前の音声形式（GetFormat）を取得できませんでした。");
+        }
+
         winrt::com_ptr<IAMStreamConfig> config;
         if (FAILED(pin->QueryInterface(IID_IAMStreamConfig, config.put_void())) || !config) {
+            AudioLog(L"録音デバイスの出力ピンに IAMStreamConfig がありません（形式は指定せず既定で使います）。");
             return false;
         }
         int capabilityCount = 0;
         int capabilitySize = 0;
         if (FAILED(config->GetNumberOfCapabilities(&capabilityCount, &capabilitySize)) || capabilityCount <= 0) {
+            AudioLog(L"録音デバイスの音声形式の候補（GetNumberOfCapabilities）を取得できませんでした。");
             return false;
         }
+        AudioLog(L"録音デバイスの音声形式の候補: %d 個", capabilityCount);
 
         // IAMStreamConfig::GetStreamCaps(index, AM_MEDIA_TYPE**, BYTE*)
         //   第 2 引数に AM_MEDIA_TYPE*（中身と pbFormat は CoTaskMemAlloc）、
@@ -1119,6 +1424,7 @@ private:
             CoTaskMemFree(mediaType);
         }
         if (bestIndex < 0) {
+            AudioLog(L"録音デバイスの形式候補に 16bit PCM がありませんでした。");
             return false;
         }
 
@@ -1136,6 +1442,21 @@ private:
         if (mediaType != nullptr) {
             ds::FreeMediaTypeBlock(*mediaType);
             CoTaskMemFree(mediaType);
+        }
+
+        if (applied) {
+            const bool sameAsBefore = hasBefore && IsSameAudioFormat(before, chosen);
+            AudioLog(
+                L"録音デバイスの音声形式を設定: %s（指定前の形式から%s）",
+                FormatDescription(chosen).c_str(),
+                sameAsBefore ? L"変更なし" : L"変更あり");
+            // 参考: SetFormat 直後にピンが名乗る形式（要求と違う形式に丸められるデバイスがある）。
+            WAVEFORMATEX afterSet{};
+            if (ReadPreferredFormat(pin, afterSet) && !IsSameAudioFormat(chosen, afterSet)) {
+                AudioLog(
+                    L"録音デバイスの SetFormat 直後の形式: %s（要求した形式と異なります）",
+                    FormatDescription(afterSet).c_str());
+            }
         }
         return applied;
     }
@@ -1363,6 +1684,7 @@ private:
     std::wstring m_devicePath;
     std::wstring m_sourceName;
     std::wstring m_openMessage;
+    std::wstring m_connectRoute; // ConnectGraph がどのルートで繋がったか（ログ用）
     WORD m_targetChannels = 2;
     DWORD m_targetRate = 48000;
     WAVEFORMATEX m_chosenFormat{};
