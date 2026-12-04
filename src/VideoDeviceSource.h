@@ -14,13 +14,18 @@
 
 #include "ICaptureSource.h"
 
+// Media Foundation の型（IMFMediaSource / IMFSourceReader / IMFSample など）を
+// 完全型としてこのヘッダー内で使うため、ここで明示的にインクルードする。
+// メンバに winrt::com_ptr<IMFSourceReader> を持つと、このヘッダーを読むすべての
+// 翻訳単位で com_ptr の解放処理（unconditional_release_ref）が実体化されるので、
+// 前方宣言だけだと C2027（認識できない型）になる。
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+
 #include <atomic>
 #include <thread>
 #include <vector>
-
-struct IMFMediaSource;
-struct IMFSourceReader;
-struct IMFSample;
 
 namespace mcv {
 
