@@ -1312,6 +1312,10 @@ void App::ShowSourceContextMenu(int index, POINT const& point) {
         header = EscapeMenuText(TruncateMenuText(item.capture->Title(), 60));
         if (!windowSource) {
             header += L"（キャプチャデバイス）";
+            if (!item.audioDeviceName.empty()) {
+                header += L" ｜ 音声: ";
+                header += EscapeMenuText(TruncateMenuText(item.audioDeviceName, 40));
+            }
         }
         InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING | MF_DISABLED, 0, header.c_str());
         InsertMenuW(menu, 1, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
