@@ -52,6 +52,188 @@ float4 PSSolid(VSOut i) : SV_Target
 {
     return g_color;
 }
+
+// ---------------------------------------------------------------------------
+// 高品質スケーリング（バイキュービック / ランツォシュ-3 / NIS 風）
+// ---------------------------------------------------------------------------
+
+// テクスチャ 1 テクセルの UV 幅。GetDimensions で正確に取る。
+float2 TexelSize()
+{
+    float w = 1.0;
+    float h = 1.0;
+    g_texture.GetDimensions(w, h);
+    return 1.0 / float2(max(w, 1.0), max(h, 1.0));
+}
+
+// トリミングされている場合に、クロップ境界の外側の色が滲み出さないよう
+// UV を「クロップ内の最初 / 最後のテクセル中心」までに寄せる。
+float2 ClampUvToCrop(float2 uv, float2 texel)
+{
+    float2 lo = g_uvRect.xy + 0.5 * texel;
+    float2 hi = g_uvRect.zw - 0.5 * texel;
+    lo = min(lo, hi);
+    hi = max(lo, hi);
+    return clamp(uv, lo, hi);
+}
+
+// 点サンプル（呼び出し側で POINT フィルタのサンプラーを束縛する）
+float3 SamplePoint(float2 uv, float2 texel)
+{
+    return g_texture.SampleLevel(g_sampler, ClampUvToCrop(uv, texel), 0).rgb;
+}
+
+// Catmull-Rom（a = -0.5）の 1 次元重み
+float CubicWeight(float x)
+{
+    x = abs(x);
+    if (x < 1.0)
+    {
+        return (1.5 * x - 2.5) * x * x + 1.0;
+    }
+    if (x < 2.0)
+    {
+        return (((x - 5.0) * x + 8.0) * x - 4.0) * -0.5;
+    }
+    return 0.0;
+}
+
+// 4x4 のバイキュービック（Catmull-Rom）
+float3 SampleCatmullRom(float2 uv, float2 texel)
+{
+    float2 size = 1.0 / texel;
+    float2 pos = uv * size - 0.5; // テクセル中心が整数になる座標
+    float2 base = floor(pos);
+    float2 frac = pos - base;
+
+    float3 sum = float3(0.0, 0.0, 0.0);
+    float sumW = 0.0;
+
+    [unroll]
+    for (int j = -1; j <= 2; ++j)
+    {
+        float wy = CubicWeight(frac.y - float(j));
+        [unroll]
+        for (int i = -1; i <= 2; ++i)
+        {
+            float wx = CubicWeight(frac.x - float(i));
+            float w = wx * wy;
+            float2 sampleUv = (base + float2(float(i), float(j)) + float2(0.5, 0.5)) * texel;
+            sum += SamplePoint(sampleUv, texel) * w;
+            sumW += w;
+        }
+    }
+
+    // 重みの合計で正規化（負の重みによるオーバーシュートは呼び出し側で saturate）
+    if (abs(sumW) < 1e-5)
+    {
+        return SamplePoint(uv, texel);
+    }
+    return sum / sumW;
+}
+
+float Sinc(float x)
+{
+    if (abs(x) < 1e-5)
+    {
+        return 1.0;
+    }
+    float pix = 3.14159265358979 * x;
+    return sin(pix) / pix;
+}
+
+// Lanczos-3 の 1 次元重み
+float Lanczos3Weight(float x)
+{
+    x = abs(x);
+    if (x >= 3.0)
+    {
+        return 0.0;
+    }
+    return Sinc(x) * Sinc(x / 3.0);
+}
+
+// 6x6 の Lanczos-3
+float3 SampleLanczos3(float2 uv, float2 texel)
+{
+    float2 size = 1.0 / texel;
+    float2 pos = uv * size - 0.5;
+    float2 base = floor(pos);
+    float2 frac = pos - base;
+
+    float3 sum = float3(0.0, 0.0, 0.0);
+    float sumW = 0.0;
+
+    [unroll]
+    for (int j = -2; j <= 3; ++j)
+    {
+        float wy = Lanczos3Weight(frac.y - float(j));
+        [unroll]
+        for (int i = -2; i <= 3; ++i)
+        {
+            float wx = Lanczos3Weight(frac.x - float(i));
+            float w = wx * wy;
+            float2 sampleUv = (base + float2(float(i), float(j)) + float2(0.5, 0.5)) * texel;
+            sum += SamplePoint(sampleUv, texel) * w;
+            sumW += w;
+        }
+    }
+
+    if (abs(sumW) < 1e-5)
+    {
+        return SamplePoint(uv, texel);
+    }
+    return sum / sumW;
+}
+
+float4 PSBicubic(VSOut i) : SV_Target
+{
+    float2 texel = TexelSize();
+    return float4(saturate(SampleCatmullRom(i.uv, texel)), 1.0);
+}
+
+float4 PSLanczos3(VSOut i) : SV_Target
+{
+    float2 texel = TexelSize();
+    return float4(saturate(SampleLanczos3(i.uv, texel)), 1.0);
+}
+
+// NIS / CAS に着想を得たエッジ適応シャープニング。
+// 高品質補間した色に、方向性勾配で重み付けした十字 4 近傍の差分を足し、
+// 近傍の最小 / 最大へクランプしてリンギングを抑える。
+float4 PSNisSharpen(VSOut i) : SV_Target
+{
+    float2 texel = TexelSize();
+
+    float3 center = SampleCatmullRom(i.uv, texel);
+
+    float3 n = SamplePoint(i.uv + float2(0.0, -texel.y), texel);
+    float3 s = SamplePoint(i.uv + float2(0.0, texel.y), texel);
+    float3 e = SamplePoint(i.uv + float2(texel.x, 0.0), texel);
+    float3 w = SamplePoint(i.uv + float2(-texel.x, 0.0), texel);
+
+    float3 lumaW = float3(0.299, 0.587, 0.114);
+    float gx = abs(dot(e - w, lumaW)); // 横方向の変化（縦エッジ）の強さ
+    float gy = abs(dot(n - s, lumaW)); // 縦方向の変化（横エッジ）の強さ
+
+    float total = gx + gy;
+    float invTotal = rcp(max(total, 1e-4));
+    float2 dir = float2(gx, gy) * invTotal; // 勾配の強い軸ほど 1 に近づく
+
+    // 勾配の強い軸に沿ってエッジを強調する（平坦な方向の差分は控えめになる）
+    float3 delta = (e - w) * dir.x + (n - s) * dir.y;
+
+    // 平坦な場所では補正しない（ノイズを増やさない）
+    float amount = saturate(total * 4.0) * 0.35;
+    float3 result = center + delta * amount;
+
+    // 近傍の最小 / 最大に収めて、白飛び・黒沈み（リンギング）を防ぐ
+    float3 mn = min(min(n, s), min(min(e, w), center));
+    float3 mx = max(max(n, s), max(max(e, w), center));
+    result = clamp(result, mn, mx);
+
+    return float4(saturate(result), 1.0);
+}
 )";
 
 bool CompileShader(char const* entryPoint, char const* target, ID3DBlob** blob, std::string& errorText) {
@@ -85,6 +267,25 @@ bool CompileShader(char const* entryPoint, char const* target, ID3DBlob** blob, 
         return false;
     }
     return true;
+}
+
+// 補間モード用のサンプラー（CLAMP・ミップなしの点 / 線形）。
+bool CreateScaleSampler(ID3D11Device* device, D3D11_FILTER filter, ID3D11SamplerState** out) {
+    D3D11_SAMPLER_DESC desc{};
+    desc.Filter = filter;
+    desc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+    desc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+    desc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    desc.MipLODBias = 0.0f;
+    desc.MaxAnisotropy = 1;
+    desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    desc.BorderColor[0] = 0.0f;
+    desc.BorderColor[1] = 0.0f;
+    desc.BorderColor[2] = 0.0f;
+    desc.BorderColor[3] = 0.0f;
+    desc.MinLOD = 0.0f;
+    desc.MaxLOD = D3D11_FLOAT32_MAX;
+    return SUCCEEDED(device->CreateSamplerState(&desc, out));
 }
 
 bool CreateConstantBuffer(ID3D11Device* device, UINT byteWidth, ID3D11Buffer** out) {
@@ -129,13 +330,17 @@ void Renderer::Shutdown() {
         m_context->ClearState();
         m_context->Flush();
     }
-    m_sampler = nullptr;
+    m_samplerLinear = nullptr;
+    m_samplerPoint = nullptr;
     m_blend = nullptr;
     m_raster = nullptr;
     m_colorCB = nullptr;
     m_rectCB = nullptr;
     m_psSolid = nullptr;
     m_psTexture = nullptr;
+    m_psBicubic = nullptr;
+    m_psLanczos3 = nullptr;
+    m_psNisSharpen = nullptr;
     m_vs = nullptr;
     ReleaseRenderTarget();
     m_swapChain = nullptr;
@@ -143,6 +348,7 @@ void Renderer::Shutdown() {
     m_device = nullptr;
     m_width = 0;
     m_height = 0;
+    m_scaleMode = ScaleMode::Bilinear;
 }
 
 bool Renderer::CreateDeviceAndSwapChain(HWND hwnd, UINT width, UINT height) {
@@ -260,6 +466,40 @@ bool Renderer::CreatePipeline() {
         return false;
     }
 
+    // --- 高品質スケーリング用のピクセルシェーダー ---
+    // どれか 1 つがコンパイルできない環境でもアプリは起動できるようにする
+    // （そのモードを選んだときはバイリニアで描画する）。
+    std::string scaleErrors;
+    auto compileScaleShader = [this, &scaleErrors](char const* entryPoint, winrt::com_ptr<ID3D11PixelShader>& out) {
+        std::string optionalError;
+        winrt::com_ptr<ID3DBlob> optionalBlob;
+        if (!CompileShader(entryPoint, "ps_5_0", optionalBlob.put(), optionalError)) {
+            scaleErrors += "[";
+            scaleErrors += entryPoint;
+            scaleErrors += "]\n";
+            scaleErrors += optionalError;
+            scaleErrors += "\n\n";
+            out = nullptr;
+            return;
+        }
+        if (FAILED(m_device->CreatePixelShader(
+                optionalBlob->GetBufferPointer(), optionalBlob->GetBufferSize(), nullptr, out.put()))) {
+            out = nullptr;
+        }
+    };
+    compileScaleShader("PSBicubic", m_psBicubic);
+    compileScaleShader("PSLanczos3", m_psLanczos3);
+    compileScaleShader("PSNisSharpen", m_psNisSharpen);
+    if (!scaleErrors.empty()) {
+        std::wstring message =
+            L"高品質スケーリング用のシェーダーをコンパイルできませんでした。\n"
+            L"該当のモードはバイリニアで表示します。\n\n";
+        for (char ch : scaleErrors) {
+            message.push_back(static_cast<wchar_t>(static_cast<unsigned char>(ch)));
+        }
+        MessageBoxW(nullptr, message.c_str(), L"MultiCapView - scale shaders", MB_OK | MB_ICONWARNING);
+    }
+
     // 矩形 + UV 矩形（2 x float4 = 32 バイト）
     if (!CreateConstantBuffer(m_device.get(), 32, m_rectCB.put())) {
         return false;
@@ -268,22 +508,11 @@ bool Renderer::CreatePipeline() {
         return false;
     }
 
-    D3D11_SAMPLER_DESC samplerDesc{};
-    samplerDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-    samplerDesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
-    samplerDesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
-    samplerDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-    samplerDesc.MipLODBias = 0.0f;
-    samplerDesc.MaxAnisotropy = 1;
-    samplerDesc.ComparisonFunc = D3D11_COMPARISON_NEVER;
-    samplerDesc.BorderColor[0] = 0.0f;
-    samplerDesc.BorderColor[1] = 0.0f;
-    samplerDesc.BorderColor[2] = 0.0f;
-    samplerDesc.BorderColor[3] = 0.0f;
-    samplerDesc.MinLOD = 0.0f;
-    samplerDesc.MaxLOD = D3D11_FLOAT32_MAX;
-    hr = m_device->CreateSamplerState(&samplerDesc, m_sampler.put());
-    if (FAILED(hr)) {
+    // 補間モード用のサンプラー：バイリニア（既定）とニアレスト（ドット絵向け）
+    if (!CreateScaleSampler(m_device.get(), D3D11_FILTER_MIN_MAG_MIP_LINEAR, m_samplerLinear.put())) {
+        return false;
+    }
+    if (!CreateScaleSampler(m_device.get(), D3D11_FILTER_MIN_MAG_MIP_POINT, m_samplerPoint.put())) {
         return false;
     }
 
@@ -389,7 +618,7 @@ bool Renderer::BeginFrame(float r, float g, float b, float a) {
     m_context->VSSetShader(m_vs.get(), nullptr, 0);
     m_context->RSSetState(m_raster.get());
 
-    ID3D11SamplerState* sampler = m_sampler.get();
+    ID3D11SamplerState* sampler = m_samplerLinear.get();
     m_context->PSSetSamplers(0, 1, &sampler);
 
     const float blendFactor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -435,7 +664,46 @@ void Renderer::DrawTexture(ID3D11ShaderResourceView* srv, RectF const& dest, Rec
 
     ID3D11ShaderResourceView* resources[1] = { srv };
     m_context->PSSetShaderResources(0, 1, resources);
-    m_context->PSSetShader(m_psTexture.get(), nullptr, 0);
+
+    // 補間モードに応じてピクセルシェーダーとサンプラーを選ぶ。
+    // 手動でテクセルを拾うモード（バイキュービック / ランツォシュ-3 / NIS）は
+    // 正確な点サンプルが必要なので、必ず POINT サンプラーと組み合わせる。
+    ID3D11PixelShader* pixelShader = m_psTexture.get();
+    ID3D11SamplerState* sampler = m_samplerLinear.get();
+    switch (m_scaleMode) {
+    case ScaleMode::NearestNeighbor:
+        sampler = m_samplerPoint.get();
+        break;
+    case ScaleMode::Bicubic:
+        if (m_psBicubic) {
+            pixelShader = m_psBicubic.get();
+            sampler = m_samplerPoint.get();
+        }
+        break;
+    case ScaleMode::Lanczos3:
+        if (m_psLanczos3) {
+            pixelShader = m_psLanczos3.get();
+            sampler = m_samplerPoint.get();
+        }
+        break;
+    case ScaleMode::NisSharpen:
+        if (m_psNisSharpen) {
+            pixelShader = m_psNisSharpen.get();
+            sampler = m_samplerPoint.get();
+        }
+        break;
+    case ScaleMode::Bilinear:
+    default:
+        break;
+    }
+    if (!sampler) {
+        sampler = m_samplerLinear.get();
+    }
+    if (sampler) {
+        m_context->PSSetSamplers(0, 1, &sampler);
+    }
+
+    m_context->PSSetShader(pixelShader, nullptr, 0);
     m_context->Draw(4, 0);
 
     // 後続の描画のために SRV を外しておく

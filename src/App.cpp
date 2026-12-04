@@ -19,6 +19,12 @@ constexpr UINT kCommandResetCrop = 1102;
 constexpr UINT kCommandBringToFront = 1103;
 constexpr UINT kCommandSendToBack = 1104;
 constexpr UINT kCommandRemoveSource = 1105;
+// スケーリングの補間モード（5 種類・連番で CheckMenuRadioItem に使う）
+constexpr UINT kCommandScaleNearest = 1201;
+constexpr UINT kCommandScaleBilinear = 1202;
+constexpr UINT kCommandScaleBicubic = 1203;
+constexpr UINT kCommandScaleLanczos3 = 1204;
+constexpr UINT kCommandScaleNisSharpen = 1205;
 
 constexpr float kBorderThickness = 1.5f;
 constexpr float kCropEdgeBand = 10.0f; // Alt + ドラッグで辺を掴む範囲（ピクセル）
@@ -56,6 +62,48 @@ void DrawRectOutline(Renderer& renderer, RectF const& box, float const color[4])
     renderer.DrawSolid(MakeRect(l, b - d, r, b), color);
     renderer.DrawSolid(MakeRect(l, t + d, l + d, b - d), color);
     renderer.DrawSolid(MakeRect(r - d, t + d, r, b - d), color);
+}
+
+// 補間モードのメニュー項目（メニューバーと右クリックメニューで共用）
+void AppendScaleModeItems(HMENU menu) {
+    AppendMenuW(menu, MF_STRING, kCommandScaleNearest, L"ニアレストネイバー（ドット絵向け）");
+    AppendMenuW(menu, MF_STRING, kCommandScaleBilinear, L"バイリニア（標準・軽量）");
+    AppendMenuW(menu, MF_STRING, kCommandScaleBicubic, L"バイキュービック（滑らか）");
+    AppendMenuW(menu, MF_STRING, kCommandScaleLanczos3, L"ランツォシュ-3（高精細）");
+    AppendMenuW(menu, MF_STRING, kCommandScaleNisSharpen, L"NIS風シャープニング（輪郭強調）");
+}
+
+UINT ScaleCommandFor(ScaleMode mode) {
+    switch (mode) {
+    case ScaleMode::NearestNeighbor:
+        return kCommandScaleNearest;
+    case ScaleMode::Bicubic:
+        return kCommandScaleBicubic;
+    case ScaleMode::Lanczos3:
+        return kCommandScaleLanczos3;
+    case ScaleMode::NisSharpen:
+        return kCommandScaleNisSharpen;
+    case ScaleMode::Bilinear:
+    default:
+        return kCommandScaleBilinear;
+    }
+}
+
+// タイトルバーに出す短い名前
+wchar_t const* ScaleModeShortLabel(ScaleMode mode) {
+    switch (mode) {
+    case ScaleMode::NearestNeighbor:
+        return L"ニアレスト";
+    case ScaleMode::Bicubic:
+        return L"バイキュービック";
+    case ScaleMode::Lanczos3:
+        return L"ランツォシュ-3";
+    case ScaleMode::NisSharpen:
+        return L"NIS風シャープ";
+    case ScaleMode::Bilinear:
+    default:
+        return L"バイリニア";
+    }
 }
 
 void ShowCaptureError(HWND owner, WindowEntry const& entry, winrt::hresult_error const& error) {
@@ -133,6 +181,14 @@ HMENU App::BuildMenuBar() {
     AppendMenuW(sourceMenu, MF_STRING, kCommandAddSource, L"ウィンドウを追加(&A)...\tCtrl+N");
     AppendMenuW(sourceMenu, MF_STRING, kCommandClearSources, L"すべてクリア(&C)");
     AppendMenuW(menuBar, MF_POPUP, reinterpret_cast<UINT_PTR>(sourceMenu), L"ソース(&S)");
+
+    // 表示 → スケーリング品質（5 種類の補間モード）
+    HMENU viewMenu = CreatePopupMenu();
+    HMENU scaleMenu = CreatePopupMenu();
+    AppendScaleModeItems(scaleMenu);
+    AppendMenuW(viewMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(scaleMenu), L"スケーリング品質(&Q)");
+    AppendMenuW(menuBar, MF_POPUP, reinterpret_cast<UINT_PTR>(viewMenu), L"表示(&V)");
+    m_scaleMenu = scaleMenu;
 
     HMENU fileMenu = CreatePopupMenu();
     AppendMenuW(fileMenu, MF_STRING, kCommandExit, L"終了(&X)\tAlt+F4");
@@ -218,6 +274,7 @@ bool App::OnCreate() {
     }
 
     UpdateTitle();
+    UpdateScaleMenuChecks();
     return true;
 }
 
@@ -591,6 +648,18 @@ void App::ShowCanvasContextMenu(POINT const& point) {
         MF_STRING | (m_sources.empty() ? static_cast<UINT>(MF_GRAYED) : 0u),
         kCommandClearSources,
         L"すべてクリア(&C)");
+
+    // キャンバスの空き領域からも補間モードを切り替えられるようにする
+    HMENU scaleMenu = CreatePopupMenu();
+    AppendScaleModeItems(scaleMenu);
+    CheckMenuRadioItem(
+        scaleMenu,
+        kCommandScaleNearest,
+        kCommandScaleNisSharpen,
+        ScaleCommandFor(m_renderer.GetScaleMode()),
+        MF_BYCOMMAND);
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(scaleMenu), L"スケーリング品質(&Q)");
+
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kCommandExit, L"終了(&X)");
 
@@ -627,6 +696,21 @@ void App::OnCommand(UINT commandId) {
         break;
     case kCommandExit:
         DestroyWindow(m_hwnd);
+        break;
+    case kCommandScaleNearest:
+        SetScaleMode(ScaleMode::NearestNeighbor);
+        break;
+    case kCommandScaleBilinear:
+        SetScaleMode(ScaleMode::Bilinear);
+        break;
+    case kCommandScaleBicubic:
+        SetScaleMode(ScaleMode::Bicubic);
+        break;
+    case kCommandScaleLanczos3:
+        SetScaleMode(ScaleMode::Lanczos3);
+        break;
+    case kCommandScaleNisSharpen:
+        SetScaleMode(ScaleMode::NisSharpen);
         break;
     default:
         break;
@@ -934,9 +1018,34 @@ void App::UpdateTitle() {
             title += L"）";
         }
     }
+    // 今どの補間モードで描いているかが分かるようにしておく
+    title += L" ｜ 補間: ";
+    title += ScaleModeShortLabel(m_renderer.GetScaleMode());
     if (m_hwnd) {
         SetWindowTextW(m_hwnd, title.c_str());
     }
+}
+
+void App::SetScaleMode(ScaleMode mode) {
+    if (m_renderer.GetScaleMode() == mode) {
+        return;
+    }
+    m_renderer.SetScaleMode(mode);
+    UpdateScaleMenuChecks();
+    UpdateTitle();
+    Render(); // 次のフレームを待たずにすぐ反映する
+}
+
+void App::UpdateScaleMenuChecks() {
+    if (!m_scaleMenu) {
+        return;
+    }
+    CheckMenuRadioItem(
+        m_scaleMenu,
+        kCommandScaleNearest,
+        kCommandScaleNisSharpen,
+        ScaleCommandFor(m_renderer.GetScaleMode()),
+        MF_BYCOMMAND);
 }
 
 void App::AdjustSelectionAfterRemoval(size_t removedIndex) {

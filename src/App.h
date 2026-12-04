@@ -107,6 +107,10 @@ private:
     void UpdateTitle();
     void AdjustSelectionAfterRemoval(size_t removedIndex);
 
+    // スケーリングの補間モード
+    void SetScaleMode(ScaleMode mode);
+    void UpdateScaleMenuChecks();
+
     HINSTANCE m_instance = nullptr;
     HWND m_hwnd = nullptr;
     Renderer m_renderer;
@@ -134,6 +138,9 @@ private:
     int m_selectedIndex = -1;
     bool m_running = true;
     bool m_trackingMouseLeave = false;
+
+    // メニューバーの「表示 → スケーリング品質」（チェックマークの更新に使う）
+    HMENU m_scaleMenu = nullptr;
 };
 
 } // namespace mcv

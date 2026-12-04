@@ -6,6 +6,16 @@
 
 namespace mcv {
 
+// スケーリング（拡大・縮小）時の補間モード。
+// 前の 2 つはサンプラーのフィルタで切り替え、後ろの 3 つはピクセルシェーダーで実装する。
+enum class ScaleMode {
+    NearestNeighbor, // ドット絵向け（POINT サンプラー）
+    Bilinear,        // 標準・軽量（LINEAR サンプラー、既定）
+    Bicubic,         // Catmull-Rom 4x4
+    Lanczos3,        // Lanczos-3 6x6
+    NisSharpen,      // NIS / CAS 風のエッジ適応シャープニング
+};
+
 class Renderer {
 public:
     Renderer() = default;
@@ -37,6 +47,10 @@ public:
     UINT Width() const noexcept { return m_width; }
     UINT Height() const noexcept { return m_height; }
 
+    // スケーリングの補間モード（DrawTexture の描画にすぐ反映される）
+    void SetScaleMode(ScaleMode mode) noexcept { m_scaleMode = mode; }
+    ScaleMode GetScaleMode() const noexcept { return m_scaleMode; }
+
 private:
     bool CreateDeviceAndSwapChain(HWND hwnd, UINT width, UINT height);
     bool CreatePipeline();
@@ -54,14 +68,20 @@ private:
     winrt::com_ptr<ID3D11VertexShader> m_vs;
     winrt::com_ptr<ID3D11PixelShader> m_psTexture;
     winrt::com_ptr<ID3D11PixelShader> m_psSolid;
+    // 高品質スケーリング用（コンパイルに失敗したものは nullptr のまま = バイリニアで描く）
+    winrt::com_ptr<ID3D11PixelShader> m_psBicubic;
+    winrt::com_ptr<ID3D11PixelShader> m_psLanczos3;
+    winrt::com_ptr<ID3D11PixelShader> m_psNisSharpen;
     winrt::com_ptr<ID3D11Buffer> m_rectCB;
     winrt::com_ptr<ID3D11Buffer> m_colorCB;
-    winrt::com_ptr<ID3D11SamplerState> m_sampler;
+    winrt::com_ptr<ID3D11SamplerState> m_samplerLinear;
+    winrt::com_ptr<ID3D11SamplerState> m_samplerPoint;
     winrt::com_ptr<ID3D11BlendState> m_blend;
     winrt::com_ptr<ID3D11RasterizerState> m_raster;
 
     UINT m_width = 0;
     UINT m_height = 0;
+    ScaleMode m_scaleMode = ScaleMode::Bilinear;
 };
 
 } // namespace mcv
