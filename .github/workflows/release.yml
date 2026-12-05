@@ -1,7 +1,8 @@
-# Windows 用の exe をビルドして、GitHub Releases に添付するワークフロー。
+# Windows 用の exe をビルドして GitHub Releases に添付します。
+# ビルドの中身は scripts/build-release.ps1 にあります（ビルド手順を変えるときはそちらだけ直せば OK）。
 #
-# - タグ `v*` を push したとき  : Release / x64 をビルドし、MultiCapView.exe と .sha256 を Release に添付
-# - 手動実行（workflow_dispatch）: ビルドして Artifacts に保存（タグ名を入力すると Release も作成）
+# - タグ `v*` を push          : ビルドして Release に MultiCapView.exe と .sha256 を添付
+# - 手動実行（workflow_dispatch）: ビルドして Artifacts に保存（tag を入れると Release も作成）
 name: Windows ビルド / Release
 
 on:
@@ -11,11 +12,10 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release を作成するタグ（例: v0.1.0）。空のままならビルドと Artifacts への保存だけ行います'
+        description: 'Release を作成するタグ（例: v0.1.0）。空ならビルドと Artifacts の保存だけ'
         required: false
         default: ''
 
-# Release の作成・アセットのアップロードに GITHUB_TOKEN を使う
 permissions:
   contents: write
 
@@ -27,76 +27,18 @@ jobs:
       - name: チェックアウト
         uses: actions/checkout@v4
 
-      - name: CMakeLists.txt からバージョンを読み取る
-        id: version
-        shell: pwsh
-        run: |
-          $match = Select-String -Path CMakeLists.txt `
-            -Pattern 'project\s*\(\s*MultiCapView\s+VERSION\s+([0-9]+(?:\.[0-9]+)*)' |
-            Select-Object -First 1
-          if (-not $match) { throw 'CMakeLists.txt からバージョンを読み取れませんでした' }
-          $version = $match.Matches[0].Groups[1].Value
-          "version=$version" >> $env:GITHUB_OUTPUT
-          Write-Host "MultiCapView $version"
-
-      - name: CMake の構成（Visual Studio 2022 / x64 / ランタイム静的リンク）
-        run: >
-          cmake -S . -B build
-          -G "Visual Studio 17 2022" -A x64
-          -DMCV_STATIC_RUNTIME=ON
-
-      - name: ビルド（Release / x64）
-        run: cmake --build build --config Release --parallel
-
-      - name: 成果物をまとめる（exe と SHA-256）
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item build\Release\MultiCapView.exe dist\MultiCapView.exe
-          $hash = (Get-FileHash dist\MultiCapView.exe -Algorithm SHA256).Hash.ToLower()
-          "$hash  MultiCapView.exe" | Set-Content -Encoding ascii dist\MultiCapView.exe.sha256
-          Get-ChildItem dist | Format-Table Name, Length
-
-      - name: Artifacts にアップロード
-        uses: actions/upload-artifact@v4
-        with:
-          name: MultiCapView-win-x64-${{ steps.version.outputs.version }}
-          path: |
-            dist/MultiCapView.exe
-            dist/MultiCapView.exe.sha256
-          if-no-files-found: error
-
-      - name: Release を作成 / 更新
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+      - name: ビルドと Release 作成
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          if ($env:GITHUB_REF -like 'refs/tags/*') {
-            $tag = $env:GITHUB_REF.Substring('refs/tags/'.Length)
-          } else {
-            $tag = $env:INPUT_TAG
-          }
-          if ([string]::IsNullOrWhiteSpace($tag)) { throw 'タグ名が空です' }
-          Write-Host "Release タグ: $tag"
+        run: ./scripts/build-release.ps1
 
-          # すでに同じタグの Release があれば、アセットだけ差し替える
-          gh release view $tag *> $null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag dist\MultiCapView.exe dist\MultiCapView.exe.sha256 --clobber
-            exit $LASTEXITCODE
-          }
-
-          $ghArgs = @(
-            $tag,
-            'dist\MultiCapView.exe',
-            'dist\MultiCapView.exe.sha256',
-            '--title', "MultiCapView $tag",
-            '--generate-notes'
-          )
-          # 手動実行のときは、その時点のコミットにタグを作る
-          if ($env:GITHUB_REF -notlike 'refs/tags/*') {
-            $ghArgs += @('--target', $env:GITHUB_SHA)
-          }
-          gh release create @ghArgs
+      - name: 成果物をアップロード（Artifacts）
+        uses: actions/upload-artifact@v4
+        with:
+          name: MultiCapView-win-x64
+          path: |
+            dist/MultiCapView.exe
+            dist/MultiCapView.exe.sha256
+          if-no-files-found: error
