@@ -220,6 +220,9 @@ cmake --build build --config Release
 build\Release\MultiCapView.exe
 ```
 
+（Visual Studio 2026 だけを入れている環境では `-G "Visual Studio 17 2022"` の代わりに
+そのバージョンのジェネレーターを指定するか、`cmake -S . -B build -A x64` のように `-G` を省いてください。）
+
 配布用に、Visual C++ ランタイムを静的にリンクした単体の exe を作ることもできます（VC++ 再頒布可能パッケージが不要になります）。
 
 ```bat
@@ -229,7 +232,9 @@ cmake --build build-static --config Release
 
 ### 自動ビルド（GitHub Actions）
 
-`.github/workflows/release.yml` が、Windows（`windows-latest`）上で `Release` / `x64` をビルドします。
+`.github/workflows/release.yml` が `scripts/build-release.ps1` を呼び、Windows（`windows-latest`）上で
+ビルドと Release 作成を行います。ビルドは Ninja + MSVC（インストールされている Visual Studio の C++ 環境を自動で使う）で、
+Visual Studio のバージョン（2022 / 2026 など）に依存しません。
 
 - **タグ `v*` を push したとき**: ビルドして GitHub Releases に `MultiCapView.exe`（と `.sha256`）を添付します。
 - **手動実行（workflow_dispatch）**: ビルドして成果物を Artifacts に残します。タグ名を入力すると Release も作成します。
@@ -254,6 +259,7 @@ src/AudioGraphTap.h         映像と同じ DirectShow グラフに録音デバ�
 src/WindowPicker.h, .cpp    キャプチャ可能なウィンドウの列挙と選択メニュー
 third_party/imgui/          Dear ImGui v1.93.1（MIT。右クリックメニューと設定パネルの描画用）
 docs/implementation-notes.md  内部実装のメモ（スレッド・DirectShow・WASAPI の扱いなど）
+scripts/build-release.ps1   Release ビルド（GitHub Actions から呼ぶ。手元の Windows でも実行できる）
 .github/workflows/release.yml Windows ビルドと Release 作成
 ```
 
