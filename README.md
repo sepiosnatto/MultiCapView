@@ -195,7 +195,7 @@
 
 ### 必要なもの
 
-- Visual Studio 2022（**C++ によるデスクトップ開発**ワークロード）
+- Visual Studio 2022 / 2026（**C++ によるデスクトップ開発**ワークロード）
 - Windows 10 SDK **10.0.22621 以降**（キャプチャ枠を消す `IsBorderRequired` と、音声の `audioclientactivationparams.h` を使用）
   - DirectShow（`dshow.h` / `strmiids.lib` / `quartz.lib`）は Windows SDK に含まれるので、追加のインストールは不要です
     （`qedit.h` / `qedit.lib` は使っていません）
@@ -215,13 +215,13 @@
 ### コマンドライン
 
 ```bat
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake -S . -B build -A x64
 cmake --build build --config Release
 build\Release\MultiCapView.exe
 ```
 
-（Visual Studio 2026 だけを入れている環境では `-G "Visual Studio 17 2022"` の代わりに
-そのバージョンのジェネレーターを指定するか、`cmake -S . -B build -A x64` のように `-G` を省いてください。）
+（`-G` を省くと、インストールされている Visual Studio（2022 / 2026 など）が自動で選ばれます。
+特定のバージョンを指定するときは `-G "Visual Studio 17 2022"` のように付けます。）
 
 配布用に、Visual C++ ランタイムを静的にリンクした単体の exe を作ることもできます（VC++ 再頒布可能パッケージが不要になります）。
 
