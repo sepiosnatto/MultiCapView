@@ -39,6 +39,7 @@ constexpr UINT kCommandSourceDown = 1110;   // 「順序 → 一つ下へ」
 constexpr UINT kCommandSourceBack = 1111;   // 「順序 → 最背面へ」
 // 表示メニュー
 constexpr UINT kCommandWindowFullscreen = 1301;
+constexpr UINT kCommandMenuBarVisible = 1302; // 「メニューバーを表示」（トグル）
 // ソースプロパティの窓の中のコントロール（OK / キャンセルは IDOK / IDCANCEL を使う）
 // スケーリングの補間モード（5 種類・連番で CheckMenuRadioItem に使う）
 constexpr UINT kCommandScaleNearest = 1201;
@@ -400,9 +401,12 @@ HMENU App::BuildMenuBar() {
         MF_STRING,
         kCommandWindowFullscreen,
         L"ウィンドウを全画面表示(&F)\tF11");
+    AppendMenuW(viewMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(viewMenu, MF_STRING, kCommandMenuBarVisible, L"メニューバーを表示(&M)");
     AppendMenuW(menuBar, MF_POPUP, reinterpret_cast<UINT_PTR>(viewMenu), L"表示(&V)");
     m_scaleMenu = scaleMenu;
     m_viewMenu = viewMenu;
+    UpdateMenuBarMenuChecks();
 
     HMENU fileMenu = CreatePopupMenu();
     AppendMenuW(fileMenu, MF_STRING, kCommandExit, L"終了(&X)\tAlt+F4");
@@ -413,6 +417,7 @@ HMENU App::BuildMenuBar() {
 
 bool App::CreateMainWindow(HINSTANCE instance, int showCommand) {
     HMENU menu = BuildMenuBar();
+    m_menuBar = menu;
 
     RECT rect{ 0, 0, 1280, 720 };
     AdjustWindowRectEx(&rect, WS_OVERLAPPEDWINDOW, TRUE, 0);
@@ -432,6 +437,11 @@ bool App::CreateMainWindow(HINSTANCE instance, int showCommand) {
         this);
 
     if (!m_hwnd) {
+        // ウィンドウができなかったら、渡せなかったメニューバーをここで破棄する。
+        if (m_menuBar) {
+            DestroyMenu(m_menuBar);
+            m_menuBar = nullptr;
+        }
         return false;
     }
 
@@ -750,6 +760,17 @@ void App::OnDestroy() {
     m_sources.clear();
     m_rtDevice = nullptr;
     m_renderer.Shutdown();
+    // メニューバーはウィンドウに付いているときは OS が破棄するが、
+    // 非表示中（SetMenu で外している間）は自動で破棄されないので、ここで破棄する。
+    if (m_menuBar) {
+        if (GetMenu(m_hwnd) == m_menuBar) {
+            SetMenu(m_hwnd, nullptr);
+        }
+        DestroyMenu(m_menuBar);
+        m_menuBar = nullptr;
+        m_scaleMenu = nullptr;
+        m_viewMenu = nullptr;
+    }
     PostQuitMessage(0);
 }
 
@@ -1382,10 +1403,15 @@ void App::BuildContextMenuPopup() {
     }
 
     if (m_contextMenuIndex < 0) {
-        // 何もないところの右クリックは「ソース追加...」だけ
+        // 何もないところの右クリックは「ソース追加...」と「メニューバーを表示」
         // （スケーリング品質などはメニューバーに集約）。
         if (ImGui::MenuItem("ソース追加...")) {
             QueueContextMenuCommand(-1, kCommandAddSourceDialog);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::Separator();
+        if (ImGui::MenuItem("メニューバーを表示", nullptr, m_menuBarVisible)) {
+            QueueContextMenuCommand(-1, kCommandMenuBarVisible);
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
@@ -1449,6 +1475,11 @@ void App::BuildContextMenuPopup() {
         QueueContextMenuCommand(index, kCommandRemoveSource);
         ImGui::CloseCurrentPopup();
     }
+    ImGui::Separator();
+    if (ImGui::MenuItem("メニューバーを表示", nullptr, m_menuBarVisible)) {
+        QueueContextMenuCommand(-1, kCommandMenuBarVisible);
+        ImGui::CloseCurrentPopup();
+    }
 
     ImGui::EndPopup();
 }
@@ -1487,6 +1518,9 @@ void App::OnCommand(UINT commandId) {
         break;
     case kCommandWindowFullscreen:
         ToggleWindowFullscreen();
+        break;
+    case kCommandMenuBarVisible:
+        ToggleMenuBar();
         break;
     case kCommandScaleNearest:
         SetScaleMode(ScaleMode::NearestNeighbor);
@@ -2164,18 +2198,17 @@ void App::EnterWindowFullscreen() {
         return;
     }
     m_fullscreenStyle = GetWindowLongPtrW(m_hwnd, GWL_STYLE);
-    m_fullscreenMenu = GetMenu(m_hwnd);
 
     MONITORINFO monitor{};
     monitor.cbSize = sizeof(monitor);
     const HMONITOR monitorHandle = MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTONEAREST);
     if (!GetMonitorInfoW(monitorHandle, &monitor)) {
-        m_fullscreenMenu = nullptr;
         return;
     }
 
     // メニューバーを外して、枠のないウィンドウをモニター全体に広げる。
-    if (m_fullscreenMenu) {
+    // 戻すかどうかは「メニューバーを表示」の設定に従う（ExitWindowFullscreen）。
+    if (GetMenu(m_hwnd) != nullptr) {
         SetMenu(m_hwnd, nullptr);
     }
     SetWindowLongPtrW(
@@ -2202,10 +2235,6 @@ void App::ExitWindowFullscreen() {
     m_fullscreen = false;
 
     SetWindowLongPtrW(m_hwnd, GWL_STYLE, m_fullscreenStyle);
-    if (m_fullscreenMenu) {
-        SetMenu(m_hwnd, m_fullscreenMenu);
-        m_fullscreenMenu = nullptr;
-    }
 
     WINDOWPLACEMENT placement = m_fullscreenPlacement;
     placement.showCmd = SW_SHOWNORMAL;
@@ -2219,8 +2248,11 @@ void App::ExitWindowFullscreen() {
         0,
         0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
-    DrawMenuBar(m_hwnd);
+    // メニューバーは「メニューバーを表示」の設定に従って戻す
+    // （非表示のまま全画面に入って出たら、非表示のまま戻る）。
+    SyncMenuBarToWindow();
     UpdateFullscreenMenuCheck();
+    UpdateMenuBarMenuChecks();
     Render();
 }
 
@@ -2232,6 +2264,64 @@ void App::UpdateFullscreenMenuCheck() {
         m_viewMenu,
         kCommandWindowFullscreen,
         MF_BYCOMMAND | (m_fullscreen ? MF_CHECKED : MF_UNCHECKED));
+}
+
+// ---------------------------------------------------------------------------
+// メニューバーの表示／非表示
+// ---------------------------------------------------------------------------
+
+void App::ToggleMenuBar() {
+    SetMenuBarVisible(!m_menuBarVisible);
+}
+
+void App::SetMenuBarVisible(bool visible) {
+    m_menuBarVisible = visible;
+    SyncMenuBarToWindow();
+    UpdateMenuBarMenuChecks();
+}
+
+void App::SyncMenuBarToWindow() {
+    if (!m_hwnd) {
+        return;
+    }
+
+    // 全画面中はメニューバーを出さない（枠のないウィンドウでモニター全体に広げるため）。
+    const bool show = m_menuBarVisible && !m_fullscreen && m_menuBar != nullptr;
+    const HMENU current = GetMenu(m_hwnd);
+
+    if (show) {
+        if (current != m_menuBar) {
+            SetMenu(m_hwnd, m_menuBar);
+        }
+    } else {
+        // 外したメニューは破棄せずに m_menuBar に持っておく
+        // （次に表示するときにそのまま付け直す。破棄は OnDestroy で行う）。
+        if (current != nullptr) {
+            SetMenu(m_hwnd, nullptr);
+        }
+    }
+
+    // メニューバーの有無でクライアント領域の高さが変わるので、枠を計算し直させる
+    // （WM_SIZE が届いて、スワップチェーンと「キャンバスに合わせる」も合わせ直される）。
+    SetWindowPos(
+        m_hwnd,
+        nullptr,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+    DrawMenuBar(m_hwnd);
+}
+
+void App::UpdateMenuBarMenuChecks() {
+    if (!m_viewMenu) {
+        return;
+    }
+    CheckMenuItem(
+        m_viewMenu,
+        kCommandMenuBarVisible,
+        MF_BYCOMMAND | (m_menuBarVisible ? MF_CHECKED : MF_UNCHECKED));
 }
 
 void App::ToggleSourceAudio(int index) {

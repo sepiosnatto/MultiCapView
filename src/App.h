@@ -197,6 +197,14 @@ private:
     void ExitWindowFullscreen();
     void UpdateFullscreenMenuCheck();
 
+    // メニューバーの表示／非表示（メニューバーの「表示」と右クリックメニューの
+    // 「メニューバーを表示」で切り替える。全画面中は常に出さない）
+    void ToggleMenuBar();
+    void SetMenuBarVisible(bool visible);
+    // 「メニューバーを表示」の設定を実際のウィンドウへ反映する。
+    void SyncMenuBarToWindow();
+    void UpdateMenuBarMenuChecks();
+
     // 音声
     void ToggleSourceAudio(int index);
     void StartSourceAudio(int index);
@@ -307,6 +315,10 @@ private:
     // メニューバーの「表示 → スケーリング品質」（チェックマークの更新に使う）
     HMENU m_scaleMenu = nullptr;
     HMENU m_viewMenu = nullptr;
+    // メニューバー本体。非表示中も破棄せずに持っておき、表示に戻すときに付け直す
+    // （SetMenu で外したメニューは OS が自動で破棄しないため、OnDestroy で破棄する）。
+    HMENU m_menuBar = nullptr;
+    bool m_menuBarVisible = true;
 
     // ソースの音量パネル（開いていなければ open が false）
     VolumeWindow m_volumeWindow;
@@ -333,11 +345,10 @@ private:
     // Render() の最後で実行する（ApplySourceSettings が Render() を直接呼ぶため）。
     int m_propertiesAction = 0;
 
-    // ウィンドウの全画面表示の状態（戻すための元の配置・スタイル・メニュー）
+    // ウィンドウの全画面表示の状態（戻すための元の配置・スタイル）
     bool m_fullscreen = false;
     WINDOWPLACEMENT m_fullscreenPlacement{};
     LONG_PTR m_fullscreenStyle = 0;
-    HMENU m_fullscreenMenu = nullptr;
 };
 
 } // namespace mcv
