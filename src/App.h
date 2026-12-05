@@ -202,20 +202,19 @@ private:
     void SetSourceAudioDevice(int index, std::wstring deviceId, std::wstring deviceName);
 
     // ソースごとの音量（右クリックメニュー「ボリューム...」）
-    // 小さなスライダーの窓を 1 つだけ開き、スライダーを動かすたびに AudioMixer へ反映する。
+    // キャンバス内の ImGui パネルを 1 つだけ開き、スライダーを動かすたびに AudioMixer へ反映する。
     struct VolumeWindow {
-        HWND hwnd = nullptr;
-        HWND trackbar = nullptr;
-        HWND valueLabel = nullptr;
-        HWND closeButton = nullptr;
-        int sourceIndex = -1; // m_sources の添え字（ソースが変わったら閉じる）
+        bool open = false;      // パネル表示中
+        bool requested = false; // 次の描画フレームで開く要求
+        int sourceIndex = -1;   // m_sources の添え字（ソースが変わったら閉じる）
+        int percent = 100;      // スライダーの現在値（0〜100）
+        POINT anchor{};         // 開く位置（クライアント座標）
+        std::string title;      // パネルのタイトル（UTF-8、「##VolumePanel」を含む）
     };
     void ShowSourceVolumeWindow(int index);
     void CloseSourceVolumeWindow();
-    void ApplyVolumeFromTrackbar();
-    void LayoutVolumeWindow(int clientWidth, int clientHeight);
-    static LRESULT CALLBACK StaticVolumeWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
-    LRESULT VolumeWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
+    void ApplyVolumePercent(int percent);
+    void BuildVolumePanel();
     // releaseSharedAudio … ソースを消すときに true（同居している受け口も AudioMixer から外す）。
     //                      false なら映像のグラフはそのままで、音声の出力だけ止める。
     void StopSourceAudio(SourceItem& item, bool releaseSharedAudio = false);
@@ -234,7 +233,7 @@ private:
     void MoveSourceUp(int index);   // 手前へ 1 つ
     void MoveSourceDown(int index); // 奥へ 1 つ
 
-    // ImGui（右クリックメニューの表示。ポップアップが開いている間だけフレームを回す）
+    // ImGui（右クリックメニューと音量パネルの表示。開いている間だけフレームを回す）
     bool InitImGui();
     void ShutdownImGui();
     void BuildContextMenuPopup();
@@ -292,14 +291,15 @@ private:
     HMENU m_scaleMenu = nullptr;
     HMENU m_viewMenu = nullptr;
 
-    // ソースの音量スライダーの窓（開いていなければ hwnd が nullptr）
+    // ソースの音量パネル（開いていなければ open が false）
     VolumeWindow m_volumeWindow;
 
     // ソースプロパティの窓（開いていなければ hwnd が nullptr）
     SourcePropertiesWindow m_sourceProperties;
 
-    // ImGui の右クリックメニュー（要求があった／開いている間だけ ImGui フレームを回す）
+    // ImGui の右クリックメニューと音量パネル（要求があった／開いている間だけ ImGui フレームを回す）
     bool m_imguiReady = false;
+    float m_imguiScale = 1.0f; // 起動時 DPI から決めた ImGui の拡大率（パネルの大きさ・位置に使う）
     bool m_contextMenuRequested = false;
     bool m_contextMenuOpen = false;
     int m_contextMenuIndex = -1;   // 対象ソース（-1 はキャンバスのメニュー）
