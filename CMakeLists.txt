@@ -6,6 +6,13 @@ if(NOT WIN32)
     message(FATAL_ERROR "MultiCapView は Windows 専用です（Windows.Graphics.Capture / Direct3D 11 を使用）。")
 endif()
 
+# 配布用に、VC++ 再頒布可能パッケージを入れなくても動く単体の exe を作るかどうか。
+# 既定は Visual Studio と同じ /MD（開発中はビルドが軽い）。
+option(MCV_STATIC_RUNTIME "MSVC のランタイムを静的にリンクする（配布用の単体 exe）" OFF)
+if(MSVC AND MCV_STATIC_RUNTIME)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)

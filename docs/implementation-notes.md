@@ -1,0 +1,150 @@
+# 実装メモ（内部の作り）
+
+README から移した、内部実装の詳細メモです。動作の仕組み・スレッド構成・DirectShow / WASAPI の扱いなど、コードを読むときの手がかりをまとめています。
+
+
+- **デバイスの共有**: 描画とキャプチャは同じ `ID3D11Device`（`D3D11_CREATE_DEVICE_BGRA_SUPPORT`）を使います。
+  WinRT 側へは `CreateDirect3D11DeviceFromDXGIDevice` で橋渡ししています。
+- **スレッド**: `Direct3D11CaptureFramePool::CreateFreeThreaded` を使うため、フレームは専用スレッドに届きます。
+  フレーム（`Direct3D11CaptureFrame`）は mutex で受け渡し、描画スレッドで自前のテクスチャへ
+  `CopySubresourceRegion` してから `Close()` します。D3D11 のイミディエイトコンテキストは描画スレッドのみが触ります。
+  キャプチャ側スレッドも同じデバイスに触るため、デバイス作成直後に
+  `ID3D11Multithread::SetMultithreadProtected(TRUE)` を有効にしています。
+- **ソースのリサイズ**: フレームプールのサーフェスは作ったときのサイズ固定なので、
+  `ContentSize` がプールのサイズと変わったら `Direct3D11CaptureFramePool::Recreate` で作り直します。
+  **`Recreate` は GraphicsCapture のコールバックスレッドから呼ぶと失敗する**ため、
+  `FrameArrived` では「作り直しの依頼」を立てるだけにし、実際の `Recreate` は
+  プールを作ったのと同じ描画スレッド（`AcquireLatest` の末尾）で実行します。失敗したときは
+  バックオフしながら再試行し、その間も届いたフレームの `ContentSize` ぶんだけをコピーして表示を続けます
+  （映像が消えてプレースホルダーのまま固まらない）。
+- **メニュー操作中・ウィンドウの移動 / サイズ変更中の描画**: メニューバーを開いている間やウィンドウをドラッグしている間は、
+  `DispatchMessageW` の内側のモーダルループに入って `Run()` のメインループが止まるため、そのままだと映像が固まります。
+  `WM_ENTERMENULOOP` / `WM_ENTERSIZEMOVE` で 16ms の `SetTimer`（ID 1）を始め、`WM_TIMER` で 1 フレーム分の
+  `Render()` を回します（移動中は `WM_SIZE` が来ないので、タイマー側でもクライアントサイズに合わせて
+  `Renderer::Resize` を呼びます。変わっていなければ何もしません）。`WM_EXITMENULOOP` / `WM_EXITSIZEMOVE` で
+  両方のモーダル状態が解除されたら `KillTimer` します（ENTER / EXIT は入れ子になることがあるので深さで数えます）。
+  リサイズ中は `WM_SIZE` からも `Render()` が呼ばれるので、タイマーの前回の呼び出し以降に描いていたら
+  その回のタイマーは見送ります（`Present(1)` が 2 回続いてドラッグが重くならないように）。
+  `Render()` はフレームの途中で `WM_SIZE` / `WM_PAINT` / `WM_TIMER` から呼ばれることがあるため、
+  `m_rendering` で再入を防いでいます（`BeginFrame` / `EndFrame` を入れ子にしない）。
+- **トリミング**: ソースは正規化クロップ矩形 `cropLeft, cropTop, cropRight, cropBottom`（初期値 0, 0, 1, 1）を持ち、
+  描画時に頂点シェーダーの `g_uvRect` でテクスチャの UV を `lerp()` して切り出します（テクスチャのコピーや
+  シェーダーの分岐は不要）。枠に収めるときのアスペクト比は
+  `元のアスペクト比 * (cropW / cropH)`（クロップ後の実効アスペクト比）を使います。
+  `Alt` + ドラッグ中は掴んだ辺の移動量を「映像が映っている矩形（letterbox を除いたフィット矩形）」の
+  変化として扱い、同じ比率でクロップ値を更新するので、残った部分が拡大・縮小しません。
+- **音声**: ソースごとに 1 本のキャプチャスレッド（MTA）を立て、
+  `ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, ...)` でプロセスツリーの音声だけを取り出します。
+  この仮想デバイスにはミックスフォーマットが無いので、`GetMixFormat` は使わずに
+  こちらの形式（16bit PCM / 出力デバイスと同じチャンネル数・サンプリング周波数）を指定し、
+  `AUDCLNT_STREAMFLAGS_LOOPBACK | EVENTCALLBACK | AUTOCONVERTPCM | SRC_DEFAULT_QUALITY` で開きます
+  （エンジン側がレート・チャンネルを変換してくれる）。取得したパケットは float にしてリングバッファへ積み、
+  ミックススレッド（1 本、MMCSS "Audio"）が既定の出力デバイス（共有モード、ミックスフォーマットそのまま）へ
+  加算ミックス + `std::clamp` のソフトクリップで書き込みます。
+  同じプロセス ID のウィンドウが複数あってもキャプチャは 1 本を共有（参照カウント）し、
+  最後の 1 つが OFF になったらスレッドと COM オブジェクトを停止・解放します。
+- **ソースごとの音量**: キャプチャ（`ProcessCapture` / `InputCapture` / 映像と同じグラフの `ExternalSource`）が
+  `std::atomic<float>` のゲイン（`0.0`〜`1.0`）を持ち、ミックススレッドがリングから加算するときに
+  `MixInto(..., gain)` でサンプルへ掛けます。ゲインの読み取りは毎バッファなので、スライダーを動かすと
+  次の出力バッファから音量が変わります（グラフの組み直しやキャプチャの再起動はしません）。
+  右クリックメニューの `ボリューム...` は、キャンバス内の Dear ImGui パネル（スライダーと `閉じる` ボタン）で、
+  スライダーが変わるたび（ドラッグの途中も含む）に `App::SourceItem::audioVolume` と `AudioMixer` を更新し、
+  パネルを閉じても値は `audioVolume` に残るので、音声の ON / OFF や音声デバイスの選び直しをしても同じ音量で鳴ります。
+- **ソースプロパティ（`SourcePropertiesWindow`）**: キャンバス内の Dear ImGui パネルに、ラジオ（種別）・
+  コンボ（取り込み対象 / 音声入力デバイス）・チェックボックスを置きます。開いている間は入力のゲートで
+  裏のキャンバス操作を止め、`Tab` / `Enter` / `Esc` は ImGui 側でダイアログと同じように扱います。
+  適用時は「取り込み元が変わったか」を `TargetWindow()` / `DevicePath()` で比べ、変わっていなければ
+  キャプチャを開き直さず音声の設定だけを反映します（映像が一瞬止まらない）。変わったときは新しいキャプチャを
+  先に開いてから差し替え、失敗したときは元のソースをそのまま残します。
+- **全画面（`F11`）**: `WINDOWPLACEMENT` と `GWL_STYLE`、`GetMenu()` のメニューハンドルを覚えて
+  `WS_POPUP` ＋ モニターの `rcMonitor` に `SetWindowPos`。戻すときはスタイル・メニュー・
+  `SetWindowPlacement` を復元して `DrawMenuBar`。
+- **吸着（スナップ）**: ドラッグ中の矩形の四辺と、キャンバスの四辺（0 / 1）・他のソースの四辺（`x`, `x+w` など）を
+  正規化座標で比べ、`10px * DPI / 96` 以内なら一番近い線へずらします。移動は左右（上下）どちらかの辺、
+  リサイズは掴んでいる辺だけを吸着させ、吸着後に「24px は内側に残す」クランプをかけます。
+  `Shift` を押している間は吸着をスキップします。
+- **キャンバスに合わせる**: `FitInside(クライアント全体, 実効アスペクト比)` の正規化値を入れ、
+  広げる前の `x / y / w / h` を `restoreX…` に覚えておいてトグルで戻します。
+  ウィンドウのリサイズ時（`OnSize`）は、広げているソースを広げ直します。
+- **切り分け**: フレームが届かない／コピーできないときは、`OutputDebugStringW`（VS の「出力」ウィンドウ）に
+  受信数・`Recreate` の HRESULT・サイズの不一致などを簡潔に出します。音声も
+  `[MCV/audio]` の接頭辞で、出力フォーマット・キャプチャの開始 / 終了・失敗理由（HRESULT つき）を出します。
+- **描画**: 4 頂点の TriangleStrip を `SV_VertexID` から生成し、矩形と UV 矩形を NDC と正規化 UV の
+  定数バッファ（32 バイト）で渡します。テクスチャ用と単色（枠・プレースホルダー・インジケータ）用の
+  2 つのピクセルシェーダーを実行時に `D3DCompile` しています。
+- **スケーリングの補間モード**: ニアレスト / バイリニアはサンプラーのフィルタ
+  （`POINT` / `LINEAR`）だけで切り替え、バイキュービック / ランツォシュ-3 / NIS 風は
+  ピクセルシェーダーで実装しています（モードごとに PS とサンプラーを束縛し直すだけなので、
+  描画先やテクスチャのコピーは増えません）。シェーダー内では `g_texture.GetDimensions()` で
+  テクセルサイズ `1 / float2(w, h)` を取り、`uv * size - 0.5` でテクセル中心が整数になる座標に
+  直してから、整数オフセットのタップを重み付きで合成します（重みは必ず合計で正規化し、
+  負の重みによるオーバーシュートは最後の `saturate` で抑える）。トリミング中は
+  `clamp(sampleUv, g_uvRect.xy + 0.5 * texel, g_uvRect.zw - 0.5 * texel)` で
+  クロップ外のテクセルを拾わないようにしています。NIS 風は補間した色に、輝度の方向性勾配で
+  重み付けした十字 4 近傍の差分を足し、近傍の最小 / 最大へクランプしてリンギングを防ぎます。
+  これらのシェーダーがコンパイルできない環境でもアプリは起動し、そのモードはバイリニアで描画します。
+- **描画ペース**: `Present(1, 0)`（VSync 待ち）でフレームレートを整え、メッセージループは `PeekMessage` で回します。
+  最小化・オクルード時は `Sleep` して CPU を使いません。
+- **キャプチャデバイス（映像）**: 列挙は `ICreateDevEnum::CreateClassEnumerator(CLSID_VideoInputDeviceCategory, ...)`
+  で moniker を回し、`IPropertyBag` から `FriendlyName` / `DevicePath` を読みます（`DevicePath` が開くときの ID）。
+  `qedit.h` は Windows 10/11 SDK に無いため、`ISampleGrabber` / `ISampleGrabberCB` と
+  `CLSID_SampleGrabber` / `CLSID_NullRenderer` / `IID_ISampleGrabber` / `IID_ISampleGrabberCB` は
+  `src/DirectShowCommon.h` に自前定義しています（vtable の順序・引数の型・`STDMETHODCALLTYPE` は qedit.h と同一）。
+  グラフは `IGraphBuilder` + `ICaptureGraphBuilder2` で、キャプチャピンの `IAMStreamConfig` から
+  1920x1080 以下の候補を「解像度 → 圧縮形式を 0.7 倍で評価した実効 FPS → 非圧縮優先」で選んで `SetFormat` します。
+  そのあと **デバイス → SampleGrabber（RGB32 を要求）→ NullRenderer** を `RenderStream` でつなぎます
+  （必要なら Color Space Converter や MJPEG デコーダが入る。`RenderStream` が通らないときは
+  手動で `Connect` し、直結できなければ Color Space Converter を挟む）。
+  グラフ構築後に `IMediaFilter::SetSyncSource(nullptr)` で**リファレンスクロックを外し**、
+  `SetBufferSamples(FALSE)` + `SetOneShot(FALSE)` + `SetCallback(cb, 1)` で `BufferCB` に直接フレームを受け取ります。
+  `biHeight` が正（ボトムアップ）のときは、行を逆順に詰め直してから D3D11 テクスチャへ渡します。
+  バッファは `m_writeBuffer`（ストリーミングスレッド専用）/ `m_readyBuffer`（mutex 保護の最新）/ `m_renderBuffer`（描画スレッド専用）
+  の 3 枚を shared_ptr で持ち、書き込み完了時に mutex の中で `std::swap(m_writeBuffer, m_readyBuffer)` するだけ。
+  描画スレッドも同様にポインタを入れ替え、重い `UpdateSubresource` はロックの外で行います
+  （ロックを持つ時間とメモリコピーを最小化）。
+  グラフの構築・Run・後始末は専用スレッド（COM は MTA）で行い、停止はイベントでそのスレッドに伝えて join します
+  （`IMediaControl::Stop` はグラフのスレッドが止まるまで待つので、UI を固めません）。
+  デバイスが外れたら `IMediaEvent` の `EC_DEVICE_LOST` でソースを閉じます。
+  デバイスは `TargetWindow()` が `nullptr`、`ProcessId()` が `0` を返すので、
+  閉じられた判定とプロセスループバック音声は自動的にスキップされます。
+- **キャプチャデバイスの音声（録音デバイス）**: 一覧は DirectShow の `CLSID_AudioInputDeviceCategory`
+  で列挙します（AmarecTV と同じ並び）。取り込みも
+  **デバイス → SampleGrabber（16bit PCM）→ NullRenderer** のグラフで、リファレンスクロックは既定（システムクロック）のまま使います。
+  `SetSyncSource(nullptr)` でクロックを外すと、録音デバイスによってはサンプルの送出が止まり `(受信 0.0 KB)` になるためです
+  （映像側は従来どおりクロックを外しています）。接続前には `IAMBufferNegotiation::SuggestAllocatorProperties` で
+  20ms 程度のバッファ（最低 1024 バイト）を提案し、既定の 500ms 級バッファによる遅れを防ぎます。
+  キャプチャピンの `IAMStreamConfig` から 16bit PCM の候補（出力と同じレート・チャンネルを優先）を選んで `SetFormat` し、
+  つながらないデバイスでは形式指定を外して受け取り、**こちら側でチャンネル数（モノラルは複製）と
+  サンプリング周波数（線形補間）を出力フォーマットへ変換**してからリングへ積みます。
+  16bit PCM 以外（float32 / 8bit / 32bit PCM）も受け取れるようにしてあり、
+  対応できない形式は理由をダイアログで伝えます。
+  `AudioMixer` は「プロセスルックバック（PID）」と「録音デバイス（`DevicePath`）」を
+  `SourceRef` で区別して同じ ID 空間で管理し、1 つのミックス出力へ加算するので、
+  ゲーム機の音とウィンドウの音を同時に鳴らせます（同じ PID / 同じデバイスは 1 本を共有）。
+- **映像と同じグラフへの同居（`AudioGraphTap`）**: 映像キャプチャデバイスのソースに録音デバイスを紐づけると、
+  `VideoDeviceSource::StartWithAudio` が映像の `IGraphBuilder` を組み立てる途中で `AudioGraphTap::Attach` を呼び、
+  同じグラフに `録音デバイス → SampleGrabber(PCM) → NullRenderer` を追加します。
+  グラフは 1 つなので、`IMediaControl::Run()` 1 回で映像と音声が同時に動き出します（AmarecTV と同じ）。
+  タップの中身は単独の録音デバイス（`AudioMixer.cpp` の `InputCapture`）の同居モードを共用していて、
+  デバイスの開き方・入力ミックスの有効化・96000 Hz 優先の形式選び・フロー制御のログはそのまま使えます。
+  受け取った PCM はコールバックで `AudioMixer::PushExternalAudio` へ渡し、`AudioMixer` 側で
+  チャンネル数・レートをミックス出力に合わせて変換します（変換の本体は `ConvertPcmToFloatRing` に共通化）。
+  同居中はクロックを外さず、終了時は `AudioGraphTap::Detach`（`SetCallback(nullptr)`）→ `IMediaControl::Stop()` の順で止めます。
+  音声 ON / OFF は `AudioMixer::SetExternalSourceMuted` で、ミックスに加えるかどうかだけを切り替えます
+  （グラフを組み直さないので映像が途切れません）。
+  同居に失敗したとき（他のアプリが録音デバイスを使用中など）は映像だけで続け、
+  音声を ON にしたときに従来の別グラフ方式へ自動でフォールバックします。
+- **画面全体（モニター）のキャプチャ**: `CaptureSource` に `StartMonitor(HMONITOR)` を追加し、
+  `IGraphicsCaptureItemInterop::CreateForMonitor` で作った `GraphicsCaptureItem` を
+  ウィンドウのときと同じ `BeginCaptureItem()`（フレームプール・`FrameArrived`・`Recreate`）に渡します。
+  `TargetWindow()` は nullptr を返すので、ウィンドウが閉じたかどうかの判定では取り除かれません。
+- **字幕のテクスチャ**: `TextSource` が DirectWrite で測ったレイアウトから、縁取り分を含むテクスチャサイズを決め、
+  `D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE` の `B8G8R8A8_UNORM` に Direct2D の
+  `ID2D1DeviceContext`（`CreateBitmapFromDxgiSurface`、`D2D1_ALPHA_MODE_PREMULTIPLIED`）で描きます。
+  グリフの輪郭は `IDWriteTextRenderer` の自作実装で `GetGlyphRunOutline` → `ID2D1TransformedGeometry` →
+  `DrawGeometry`（縁取り、線の太さは設定の 2 倍で外側に設定分だけ出る）→ `FillGeometry`（文字本体）の順です。
+  描き直しは文字や設定が変わったときだけ（`UpdateSettings`）行います。
+- **字幕の合成**: 字幕のテクスチャはプリマルチプライドなので、`Renderer::DrawTextureAlpha` が
+  `ONE / INV_SRC_ALPHA` のブレンドに切り替えて描きます。アルファを保つシェーダー（`PSTextureAlpha`）と
+  バイリニアを使い、透明部分が黒ずまないようにしています。
+
