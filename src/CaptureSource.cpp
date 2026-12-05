@@ -183,9 +183,11 @@ void CaptureSource::Stop() {
     // 実行中のコールバックが終わるのを待つ（終わってからメンバを破棄する）
     WaitForCallbackIdle();
 
+    wgc::Direct3D11CaptureFrame frameToClose{ nullptr };
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        ClosePendingFrameLocked();
+        frameToClose = m_pending;
+        m_pending = nullptr;
         m_pendingTaken = false;
         m_srv = nullptr;
         m_texture = nullptr;
@@ -194,6 +196,12 @@ void CaptureSource::Stop() {
         m_texHeight = 0;
         m_pendingContentWidth = 0;
         m_pendingContentHeight = 0;
+    }
+    if (frameToClose) {
+        try {
+            frameToClose.Close();
+        } catch (...) {
+        }
     }
 
     m_recreateRequested.store(false);
@@ -214,16 +222,6 @@ float CaptureSource::ContentAspect() const {
         return m_aspect;
     }
     return 1.0f;
-}
-
-void CaptureSource::ClosePendingFrameLocked() {
-    if (m_pending) {
-        try {
-            m_pending.Close();
-        } catch (...) {
-        }
-        m_pending = nullptr;
-    }
 }
 
 void CaptureSource::WaitForCallbackIdle() {
@@ -301,25 +299,40 @@ void CaptureSource::ProcessFrame(wgc::Direct3D11CaptureFramePool const& pool) {
         }
     }
 
+    // ロックの中では差し替えだけを行い、フレームの Close はロックの外で行う。
+    // Close は GraphicsCapture の内部で待たされることがあり、ロックを持ったまま
+    // 呼ぶと描画スレッド側（FinishTakenFrame）と待ち合いになって固まるため。
+    wgc::Direct3D11CaptureFrame frameToClose{ nullptr };
+    bool dropNewFrame = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (m_stopped.load()) {
-            try {
-                frame.Close();
-            } catch (...) {
+            dropNewFrame = true;
+        } else {
+            if (!m_pendingTaken) {
+                frameToClose = m_pending; // 描画されなかった古いフレームを返却
             }
-            return;
+            // 取り出し中（コピー中）のフレームはここでは閉じない。
+            // コピーが終わったときに FinishTakenFrame が閉じる。
+            m_pending = frame;
+            m_pendingTaken = false;
+            m_pendingContentWidth = contentSize.Width;
+            m_pendingContentHeight = contentSize.Height;
+            m_aspect = static_cast<float>(contentSize.Width) / static_cast<float>(contentSize.Height);
         }
-        if (!m_pendingTaken) {
-            ClosePendingFrameLocked(); // 描画されなかった古いフレームを返却
+    }
+    if (dropNewFrame) {
+        try {
+            frame.Close();
+        } catch (...) {
         }
-        // 取り出し中（コピー中）のフレームはここでは閉じない。
-        // コピーが終わったときに FinishTakenFrame が閉じる。
-        m_pending = frame;
-        m_pendingTaken = false;
-        m_pendingContentWidth = contentSize.Width;
-        m_pendingContentHeight = contentSize.Height;
-        m_aspect = static_cast<float>(contentSize.Width) / static_cast<float>(contentSize.Height);
+        return;
+    }
+    if (frameToClose) {
+        try {
+            frameToClose.Close();
+        } catch (...) {
+        }
     }
 }
 
@@ -383,13 +396,22 @@ void CaptureSource::HandleRecreateRequest() {
 }
 
 void CaptureSource::FinishTakenFrame(wgc::Direct3D11CaptureFrame const& frame) {
+    // ここでも Close はロックの外で行う（ProcessFrame と同じ理由）。
+    wgc::Direct3D11CaptureFrame frameToClose{ nullptr };
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (m_pending == frame) {
-            ClosePendingFrameLocked();
+            frameToClose = m_pending;
+            m_pending = nullptr;
             m_pendingTaken = false;
-            return;
         }
+    }
+    if (frameToClose) {
+        try {
+            frameToClose.Close();
+        } catch (...) {
+        }
+        return;
     }
     // 既に新しいフレームへ差し替わっていたら、取り出した古いフレームだけを閉じる
     // （m_pending 側は次回の AcquireLatest で処理する）。

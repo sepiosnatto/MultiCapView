@@ -40,7 +40,6 @@ public:
 private:
     void OnFrameArrived(wgc::Direct3D11CaptureFramePool const& pool, winrt::Windows::Foundation::IInspectable const& args);
     void ProcessFrame(wgc::Direct3D11CaptureFramePool const& pool);
-    void ClosePendingFrameLocked();
     void WaitForCallbackIdle();
 
     // 描画スレッドから呼ぶ。受け取ったフレームを自前のテクスチャへコピーして SRV を返す。
