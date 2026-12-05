@@ -478,12 +478,19 @@ bool App::OnCreate() {
 }
 
 LRESULT App::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
-    // ImGui のポップアップやパネルが出ている間は、先に ImGui へ入力を渡す。
-    if (m_imguiReady && (m_contextMenuRequested || m_contextMenuOpen ||
-            m_volumeWindow.requested || m_volumeWindow.open ||
-            m_sourceProperties.requested || m_sourceProperties.open) &&
-        ImGui_ImplWin32_WndProcHandler(hwnd, message, wParam, lParam)) {
-        return true;
+    // ImGui へは常に入力を渡す（公式の組み込み方と同じ）。
+    // 「UI が出ている間だけ」にすると、パネルを閉じた直後のキー離し（WM_KEYUP）が
+    // ImGui に届かず、キーが押されたままの状態で残ってしまう（次に開いたときに
+    // Esc や Enter が誤作動する）。戻り値で握りつぶすのは UI 表示中だけにする。
+    const bool uiActive = m_contextMenuRequested || m_contextMenuOpen ||
+        m_volumeWindow.requested || m_volumeWindow.open ||
+        m_sourceProperties.requested || m_sourceProperties.open;
+    if (m_imguiReady) {
+        const LRESULT imguiResult =
+            ImGui_ImplWin32_WndProcHandler(hwnd, message, wParam, lParam);
+        if (uiActive && imguiResult) {
+            return true;
+        }
     }
 
     switch (message) {
@@ -2526,6 +2533,7 @@ void App::ShowSourceProperties(int index) {
     // 種別・一覧・音声の初期状態
     UpdateSourcePropertiesState();
 
+    m_propertiesAction = 0;
     m_sourceProperties.requested = true;
 }
 
