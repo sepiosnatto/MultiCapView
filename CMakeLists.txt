@@ -15,6 +15,8 @@ add_executable(MultiCapView WIN32
     src/App.cpp
     src/Renderer.cpp
     src/CaptureSource.cpp
+    src/MonitorList.cpp
+    src/TextSource.cpp
     src/DirectShowCommon.cpp
     src/VideoDeviceSource.cpp
     src/AudioMixer.cpp
@@ -54,6 +56,8 @@ target_link_libraries(MultiCapView PRIVATE
     d3d11
     dxgi
     d3dcompiler
+    d2d1        # 字幕ソースの描画（Direct2D）
+    dwrite      # 字幕ソースの文字のレイアウト・輪郭（DirectWrite）
     windowsapp
     dwmapi
     mmdevapi

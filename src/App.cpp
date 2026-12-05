@@ -7,6 +7,8 @@
 #include <commctrl.h> // TRACKBAR_CLASSW（音量スライダー）
 #include <windowsx.h>
 
+#include <cstring> // memcpy（ImGui の入力欄のバッファ）
+
 #include "imgui.h"
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_win32.h"
@@ -27,6 +29,8 @@ constexpr UINT kCommandExit = 1003;
 constexpr UINT kCommandRemoveSelected = 1004;
 constexpr UINT kCommandAddCaptureDevice = 1005;   // メニュー「キャプチャデバイスを追加...」
 constexpr UINT kCommandAddSourceDialog = 1006;    // 右クリック「ソース追加...」（ソースプロパティを開く）
+constexpr UINT kCommandAddMonitor = 1007;         // メニュー「画面全体を追加...」
+constexpr UINT kCommandAddText = 1008;            // メニュー「字幕を追加...」
 // ソースを右クリックしたときのメニュー
 constexpr UINT kCommandSourceProperties = 1101;
 constexpr UINT kCommandResetCrop = 1102;
@@ -177,6 +181,48 @@ std::string WideToUtf8(std::wstring const& text) {
     return result;
 }
 
+// ImGui の入力欄（UTF-8）の文字列をワイド文字列へ変換する。
+std::wstring Utf8ToWide(std::string const& text) {
+    if (text.empty()) {
+        return {};
+    }
+    const int length = MultiByteToWideChar(
+        CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), nullptr, 0);
+    if (length <= 0) {
+        return {};
+    }
+    std::wstring result(static_cast<size_t>(length), L'\0');
+    MultiByteToWideChar(
+        CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), result.data(), length);
+    return result;
+}
+
+// UTF-8 の文字列を固定長のバッファへコピーする（ImGui の入力欄用。あふれたら切る）。
+void CopyUtf8ToBuffer(std::string const& text, char* buffer, size_t bufferSize) {
+    if (buffer == nullptr || bufferSize == 0) {
+        return;
+    }
+    const size_t count = (std::min)(text.size(), bufferSize - 1);
+    if (count > 0) {
+        std::memcpy(buffer, text.data(), count);
+    }
+    buffer[count] = '\0';
+}
+
+// 字幕のフォント選択コンボに並べる候補（このほかは「フォント名」の欄に直接入力できる）。
+char const* const kFontChoices[] = {
+    "Meiryo",
+    "Yu Gothic UI",
+    "Yu Gothic",
+    "MS PGothic",
+    "MS Gothic",
+    "BIZ UDPGothic",
+    "BIZ UDGothic",
+    "Segoe UI",
+    "Arial",
+    "Noto Sans JP",
+};
+
 // ソースの矩形（正規化座標）はキャンバスの外にはみ出してよいが、
 // 最低 kKeepVisiblePx はウィンドウ内に残す（全部外へ出て掴めなくなるのを防ぐ）。
 void ClampSourceRectToCanvas(
@@ -321,6 +367,39 @@ void ShowCaptureError(HWND owner, WindowEntry const& entry, winrt::hresult_error
     MessageBoxW(owner, message.c_str(), L"MultiCapView (MCV)", MB_OK | MB_ICONWARNING);
 }
 
+// 画面全体（モニター）のキャプチャを始められなかったときの案内。
+void ShowMonitorCaptureError(HWND owner, std::wstring const& monitorName, winrt::hresult_error const& error) {
+    const unsigned int codeValue = static_cast<unsigned int>(error.code().value);
+    const wchar_t digits[] = L"0123456789ABCDEF";
+    std::wstring code = L"0x";
+    for (int shift = 28; shift >= 0; shift -= 4) {
+        code.push_back(digits[(codeValue >> shift) & 0xFu]);
+    }
+
+    std::wstring message = L"「";
+    message += monitorName.empty() ? L"画面全体" : monitorName;
+    message += L"」をキャプチャできませんでした。\n\n";
+    message += error.message().c_str();
+    message += L" (";
+    message += code;
+    message += L")\n\n";
+    message += L"・保護されたコンテンツ（DRM のかかった映像など）はキャプチャできません。\n";
+    message += L"・画面のキャプチャは Windows 10 1903 以降で使えます。\n";
+    message += L"・同じ画面を別のアプリがキャプチャしている場合は、そのアプリを止めて試してみてください。";
+    MessageBoxW(owner, message.c_str(), L"MultiCapView (MCV)", MB_OK | MB_ICONWARNING);
+}
+
+// 字幕ソースを作れなかったときの案内。
+void ShowTextSourceError(HWND owner) {
+    MessageBoxW(
+        owner,
+        L"字幕のテクスチャを作れませんでした。\n\n"
+        L"・Direct2D / DirectWrite が使えるか確認してください（Windows 10 以降なら標準で入っています）。\n"
+        L"・文字数や行数が極端に多いときは、短くしてからもう一度試してみてください。",
+        L"MultiCapView (MCV)",
+        MB_OK | MB_ICONWARNING);
+}
+
 } // namespace
 
 App::~App() {
@@ -386,6 +465,8 @@ HMENU App::BuildMenuBar() {
         MF_STRING,
         kCommandAddCaptureDevice,
         L"キャプチャデバイスを追加(&D)...\tCtrl+Shift+N");
+    AppendMenuW(sourceMenu, MF_STRING, kCommandAddMonitor, L"画面全体を追加(&M)...");
+    AppendMenuW(sourceMenu, MF_STRING, kCommandAddText, L"字幕を追加(&T)...");
     AppendMenuW(sourceMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(sourceMenu, MF_STRING, kCommandClearSources, L"すべてクリア(&C)");
     AppendMenuW(menuBar, MF_POPUP, reinterpret_cast<UINT_PTR>(sourceMenu), L"ソース(&S)");
@@ -846,10 +927,15 @@ void App::Render() {
         if (texture) {
             // クロップ後の実効アスペクト比で枠内に収める（引き伸ばさない）。
             const float aspect = EffectiveAspect(item);
-            m_renderer.DrawTexture(
-                texture,
-                FitInside(box, aspect),
-                MakeRect(item.cropLeft, item.cropTop, item.cropRight, item.cropBottom));
+            const RectF fitted = FitInside(box, aspect);
+            const RectF cropRect =
+                MakeRect(item.cropLeft, item.cropTop, item.cropRight, item.cropBottom);
+            // 字幕（アルファ付き）は下のソースに透かして重ねる。
+            if (item.capture && item.capture->HasAlpha()) {
+                m_renderer.DrawTextureAlpha(texture, fitted, cropRect);
+            } else {
+                m_renderer.DrawTexture(texture, fitted, cropRect);
+            }
         } else {
             m_renderer.DrawSolid(box, placeholderColor);
         }
@@ -1082,6 +1168,98 @@ bool App::CreateWindowSourceItem(SourceItem& item, WindowEntry const& entry) {
     item.audioDeviceId.clear();
     item.audioDeviceName.clear();
     return true;
+}
+
+// 画面全体（モニター）のソースを作ってキャプチャを開始する。
+// モニター全体なので単一アプリの音声ではなく、音声はなし。
+bool App::CreateMonitorSourceItem(SourceItem& item, HMONITOR monitor, std::wstring const& monitorName) {
+    if (!m_rtDevice || !m_renderer.Device()) {
+        MessageBoxW(
+            m_hwnd,
+            L"Direct3D デバイスの準備ができていません。アプリを起動し直してみてください。",
+            L"MultiCapView (MCV)",
+            MB_OK | MB_ICONWARNING);
+        return false;
+    }
+    if (monitor == nullptr) {
+        return false;
+    }
+
+    auto source = std::make_unique<CaptureSource>();
+    try {
+        source->StartMonitor(
+            m_rtDevice,
+            m_renderer.Device(),
+            monitor,
+            monitorName.empty() ? std::wstring(L"画面全体") : monitorName);
+    } catch (winrt::hresult_error const& error) {
+        ShowMonitorCaptureError(m_hwnd, monitorName, error);
+        return false;
+    } catch (...) {
+        MessageBoxW(
+            m_hwnd,
+            L"画面全体のキャプチャの開始中に予期しないエラーが発生しました。",
+            L"MultiCapView (MCV)",
+            MB_OK | MB_ICONWARNING);
+        return false;
+    }
+
+    item.capture = std::move(source);
+    item.audioDeviceId.clear();
+    item.audioDeviceName.clear();
+    item.audioEnabled = false;
+    return true;
+}
+
+// 字幕のソースを作る（Direct2D + DirectWrite で文字をテクスチャにする）。
+bool App::CreateTextSourceItem(SourceItem& item, TextSettings const& settings) {
+    if (!m_renderer.Device()) {
+        MessageBoxW(
+            m_hwnd,
+            L"Direct3D デバイスの準備ができていません。アプリを起動し直してみてください。",
+            L"MultiCapView (MCV)",
+            MB_OK | MB_ICONWARNING);
+        return false;
+    }
+
+    auto source = std::make_unique<TextSource>();
+    if (!source->Start(m_renderer.Device(), settings)) {
+        ShowTextSourceError(m_hwnd);
+        return false;
+    }
+
+    item.capture = std::move(source);
+    item.audioDeviceId.clear();
+    item.audioDeviceName.clear();
+    item.audioEnabled = false;
+    item.audioId = 0;
+    item.audioSharedGraph = false;
+    return true;
+}
+
+// 音声を出せるソースか（ウィンドウのアプリ音声と、キャプチャデバイスの録音デバイスだけ）。
+bool App::SourceSupportsAudio(SourceItem const& item) {
+    if (!item.capture) {
+        return false;
+    }
+    if (dynamic_cast<TextSource*>(item.capture.get()) != nullptr) {
+        return false;
+    }
+    if (auto* windowSource = dynamic_cast<CaptureSource*>(item.capture.get())) {
+        return windowSource->TargetMonitor() == nullptr;
+    }
+    return dynamic_cast<VideoDeviceSource*>(item.capture.get()) != nullptr;
+}
+
+// ソースの種別（ソースプロパティの初期表示に使う）。
+App::SourceKind App::SourceItemKind(SourceItem const& item) {
+    if (dynamic_cast<TextSource*>(item.capture.get()) != nullptr) {
+        return SourceKind::Text;
+    }
+    if (auto* windowSource = dynamic_cast<CaptureSource*>(item.capture.get())) {
+        return (windowSource->TargetMonitor() != nullptr) ? SourceKind::Monitor : SourceKind::Window;
+    }
+    return SourceKind::CaptureDevice;
 }
 
 void App::AddCaptureDevice() {
@@ -1432,12 +1610,13 @@ void App::BuildContextMenuPopup() {
     const bool hasCrop = item.HasCrop();
     const bool isFront = static_cast<size_t>(index) + 1 >= m_sources.size();
     const bool isBack = index <= 0;
+    const bool audioCapable = SourceSupportsAudio(item);
 
     if (ImGui::MenuItem("ソースプロパティ...")) {
         QueueContextMenuCommand(index, kCommandSourceProperties);
         ImGui::CloseCurrentPopup();
     }
-    if (ImGui::MenuItem("ボリューム...")) {
+    if (ImGui::MenuItem("ボリューム...", nullptr, false, audioCapable)) {
         QueueContextMenuCommand(index, kCommandSourceVolume);
         ImGui::CloseCurrentPopup();
     }
@@ -1504,6 +1683,12 @@ void App::OnCommand(UINT commandId) {
         break;
     case kCommandAddSourceDialog:
         ShowSourceProperties(-1);
+        break;
+    case kCommandAddMonitor:
+        ShowSourceProperties(-1, SourceKind::Monitor);
+        break;
+    case kCommandAddText:
+        ShowSourceProperties(-1, SourceKind::Text);
         break;
     case kCommandClearSources:
         ClearSources();
@@ -2349,6 +2534,18 @@ void App::StartSourceAudio(int index) {
         return;
     }
 
+    // 画面全体・字幕のソースには音声がない（単一アプリの音声でも録音デバイスでもない）。
+    if (!SourceSupportsAudio(item)) {
+        MessageBoxW(
+            m_hwnd,
+            L"このソース（画面全体／字幕）は音声を出力できません。\n\n"
+            L"画面全体の音声はまだ取り込めません。音を出したいときは、\n"
+            L"そのアプリのウィンドウを「ウィンドウ」のソースとして追加してください。",
+            L"MultiCapView (MCV)",
+            MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+
     // 1) ウィンドウ（アプリ）のソース: そのアプリの音だけをプロセスループバックで取る。
     const DWORD processId = item.capture->ProcessId();
     if (processId != 0) {
@@ -2796,7 +2993,7 @@ void App::BuildVolumePanel() {
 // （ApplySourceSettings が Render() を直接呼ぶため）。
 // ---------------------------------------------------------------------------
 
-void App::ShowSourceProperties(int index) {
+void App::ShowSourceProperties(int index, SourceKind initialKind) {
     if (m_sourceProperties.open || m_sourceProperties.requested) {
         CloseSourcePropertiesWindow();
     }
@@ -2812,25 +3009,41 @@ void App::ShowSourceProperties(int index) {
     m_sourceProperties.windows = EnumerateCapturableWindows(m_hwnd);
     m_sourceProperties.devices = EnumerateVideoCaptureDevices();
     m_sourceProperties.audioDevices = EnumerateAudioInputDevices();
+    m_sourceProperties.monitors = EnumerateMonitors();
+    m_sourceProperties.fontChoices.assign(kFontChoices, kFontChoices + _countof(kFontChoices));
 
-    // 初期値（編集なら今のソースの設定）
-    bool windowMode = true;
+    // 初期値（編集なら今のソースの設定、新規なら指定された種別）
+    SourceKind kind = initialKind;
+    TextSettings textSettings;
     bool audioEnabled = false;
     if (editing) {
         SourceItem const& item = m_sources[static_cast<size_t>(index)];
         audioEnabled = item.audioEnabled;
-        if (dynamic_cast<CaptureSource*>(item.capture.get()) == nullptr) {
-            windowMode = false;
+        kind = SourceItemKind(item);
+        if (auto* textSource = dynamic_cast<TextSource*>(item.capture.get())) {
+            textSettings = textSource->Settings();
         }
     }
-    m_sourceProperties.windowMode = windowMode;
-    m_sourceProperties.audioEnabled = audioEnabled;
+    m_sourceProperties.kind = kind;
+    m_sourceProperties.textSettings = textSettings;
+    // 画面全体・字幕は音声なし（チェックボックスも出さない）
+    m_sourceProperties.audioEnabled =
+        audioEnabled && kind != SourceKind::Monitor && kind != SourceKind::Text;
+    CopyUtf8ToBuffer(
+        WideToUtf8(textSettings.text),
+        m_sourceProperties.textBuffer,
+        _countof(m_sourceProperties.textBuffer));
+    CopyUtf8ToBuffer(
+        WideToUtf8(textSettings.fontFamily),
+        m_sourceProperties.fontBuffer,
+        _countof(m_sourceProperties.fontBuffer));
     m_sourceProperties.title = editing
         ? "ソースプロパティ##SourceProperties"
         : "ソースを追加##SourceProperties";
 
     // 種別・一覧・音声の初期状態
     UpdateSourcePropertiesState();
+    m_sourceProperties.resizeRequested = true;
 
     m_propertiesAction = 0;
     m_sourceProperties.requested = true;
@@ -2843,7 +3056,8 @@ void App::CloseSourcePropertiesWindow() {
 void App::PopulateSourcePropertiesTargets() {
     SourcePropertiesWindow& state = m_sourceProperties;
     state.targetLabels.clear();
-    if (state.windowMode) {
+    switch (state.kind) {
+    case SourceKind::Window:
         for (size_t i = 0; i < state.windows.size(); ++i) {
             WindowEntry const& entry = state.windows[i];
             std::wstring label = TruncateMenuText(entry.title, 60);
@@ -2854,20 +3068,36 @@ void App::PopulateSourcePropertiesTargets() {
             // 同じ表示の項目が並んでも ImGui の ID が衝突しないよう、末尾に見えない ID を付ける。
             state.targetLabels.push_back(WideToUtf8(label) + "##t" + std::to_string(i));
         }
-    } else {
+        break;
+    case SourceKind::CaptureDevice:
         for (size_t i = 0; i < state.devices.size(); ++i) {
             state.targetLabels.push_back(
                 WideToUtf8(TruncateMenuText(state.devices[i].friendlyName, 70)) +
                 "##t" + std::to_string(i));
         }
+        break;
+    case SourceKind::Monitor:
+        for (size_t i = 0; i < state.monitors.size(); ++i) {
+            state.targetLabels.push_back(
+                WideToUtf8(state.monitors[i].label) + "##t" + std::to_string(i));
+        }
+        break;
+    case SourceKind::Text:
+    default:
+        // 字幕は「取り込み対象」がない（テキストと見た目だけを設定する）。
+        break;
     }
 }
 
 void App::PopulateSourcePropertiesAudio() {
     SourcePropertiesWindow& state = m_sourceProperties;
     state.audioLabels.clear();
-    if (state.windowMode) {
+    if (state.kind == SourceKind::Window) {
         state.audioLabels.push_back(WideToUtf8(L"（このウィンドウの音声）") + "##a0");
+        state.audioIndex = 0;
+    } else if (state.kind == SourceKind::Monitor || state.kind == SourceKind::Text) {
+        // 画面全体は単一アプリの音声ではなく、字幕はそもそも音声を持たない。
+        state.audioLabels.push_back(WideToUtf8(L"（音声なし）") + "##a0");
         state.audioIndex = 0;
     } else if (state.audioDevices.empty()) {
         state.audioLabels.push_back(WideToUtf8(L"（録音デバイスが見つかりません）") + "##a0");
@@ -2902,7 +3132,7 @@ bool App::SelectSourcePropertiesAudioDevice(std::wstring const& deviceId) {
 // 選んでいる映像キャプチャデバイスに合う録音デバイス（同じ名前を含むもの）を選ぶ。
 void App::AutoPairSourcePropertiesAudio() {
     SourcePropertiesWindow& state = m_sourceProperties;
-    if (state.windowMode) {
+    if (state.kind != SourceKind::CaptureDevice) {
         return;
     }
     const int targetIndex = state.targetIndex;
@@ -2919,9 +3149,15 @@ void App::UpdateSourcePropertiesHint() {
     SourcePropertiesWindow& state = m_sourceProperties;
 
     std::wstring hint;
-    if (state.windowMode) {
+    if (state.kind == SourceKind::Window) {
         hint = L"ウィンドウの音声は、そのアプリの音をそのまま取り込みます。\n"
                L"「音声を出力する」で鳴らす／止めるを切り替えられます。";
+    } else if (state.kind == SourceKind::Monitor) {
+        hint = L"画面全体（モニター全体）をそのまま映します。\n"
+               L"カーソルは映りません。音声はありません（画面全体の音はまだ取り込めません）。";
+    } else if (state.kind == SourceKind::Text) {
+        hint = L"文字をテクスチャにして、ほかのソースの上に重ねます。\n"
+               L"背景色のアルファを 0 にすると、文字と縁取りだけになります。";
     } else if (state.audioDevices.empty()) {
         hint = L"録音デバイスが見つかりません。音声を出すときは、キャプチャボードを接続してから\n"
                L"この画面を開き直してください（映像だけでも追加できます）。";
@@ -2943,7 +3179,8 @@ void App::UpdateSourcePropertiesState() {
 
     // 選ぶ行: 編集ならそのソースの今の対象、なければ先頭。
     int row = -1;
-    if (state.windowMode) {
+    switch (state.kind) {
+    case SourceKind::Window: {
         HWND wanted = nullptr;
         if (state.sourceIndex >= 0 && static_cast<size_t>(state.sourceIndex) < m_sources.size()) {
             if (auto* windowSource =
@@ -2962,7 +3199,9 @@ void App::UpdateSourcePropertiesState() {
         if (row < 0 && !state.windows.empty()) {
             row = 0;
         }
-    } else {
+        break;
+    }
+    case SourceKind::CaptureDevice: {
         std::wstring wanted;
         if (state.sourceIndex >= 0 && static_cast<size_t>(state.sourceIndex) < m_sources.size()) {
             if (auto* deviceSource = dynamic_cast<VideoDeviceSource*>(
@@ -2981,11 +3220,38 @@ void App::UpdateSourcePropertiesState() {
         if (row < 0 && !state.devices.empty()) {
             row = 0;
         }
+        break;
+    }
+    case SourceKind::Monitor: {
+        HMONITOR wanted = nullptr;
+        if (state.sourceIndex >= 0 && static_cast<size_t>(state.sourceIndex) < m_sources.size()) {
+            if (auto* monitorSource = dynamic_cast<CaptureSource*>(
+                    m_sources[static_cast<size_t>(state.sourceIndex)].capture.get())) {
+                wanted = monitorSource->TargetMonitor();
+            }
+        }
+        if (wanted != nullptr) {
+            for (size_t i = 0; i < state.monitors.size(); ++i) {
+                if (state.monitors[i].monitor == wanted) {
+                    row = static_cast<int>(i);
+                    break;
+                }
+            }
+        }
+        if (row < 0 && !state.monitors.empty()) {
+            row = 0;
+        }
+        break;
+    }
+    case SourceKind::Text:
+    default:
+        row = -1;
+        break;
     }
     state.targetIndex = row;
 
     PopulateSourcePropertiesAudio();
-    if (!state.windowMode) {
+    if (state.kind == SourceKind::CaptureDevice) {
         bool selected = false;
         if (state.sourceIndex >= 0 && static_cast<size_t>(state.sourceIndex) < m_sources.size()) {
             const std::wstring wantedAudio = m_sources[static_cast<size_t>(state.sourceIndex)].audioDeviceId;
@@ -3006,41 +3272,68 @@ bool App::ReadSourceSettings(SourceSettings& settings) const {
     const SourcePropertiesWindow& state = m_sourceProperties;
 
     const int targetIndex = state.targetIndex;
-    settings.kind = state.windowMode ? SourceKind::Window : SourceKind::CaptureDevice;
+    settings.kind = state.kind;
     settings.audioEnabled = state.audioEnabled;
 
-    if (state.windowMode) {
+    switch (state.kind) {
+    case SourceKind::Window:
         if (targetIndex < 0 || static_cast<size_t>(targetIndex) >= state.windows.size()) {
             return false;
         }
         settings.window = state.windows[static_cast<size_t>(targetIndex)].hwnd;
         settings.windowTitle = state.windows[static_cast<size_t>(targetIndex)].title;
         return settings.window != nullptr;
+
+    case SourceKind::CaptureDevice: {
+        if (targetIndex < 0 || static_cast<size_t>(targetIndex) >= state.devices.size()) {
+            return false;
+        }
+        settings.devicePath = state.devices[static_cast<size_t>(targetIndex)].devicePath;
+        settings.deviceName = state.devices[static_cast<size_t>(targetIndex)].friendlyName;
+
+        const int audioIndex = state.audioIndex;
+        if (audioIndex >= 1 && state.audioDevices.size() >= static_cast<size_t>(audioIndex)) {
+            const AudioInputDeviceEntry& device = state.audioDevices[static_cast<size_t>(audioIndex - 1)];
+            settings.audioDeviceId = device.id;
+            settings.audioDeviceName = device.friendlyName;
+        }
+        return !settings.devicePath.empty();
     }
 
-    if (targetIndex < 0 || static_cast<size_t>(targetIndex) >= state.devices.size()) {
-        return false;
-    }
-    settings.devicePath = state.devices[static_cast<size_t>(targetIndex)].devicePath;
-    settings.deviceName = state.devices[static_cast<size_t>(targetIndex)].friendlyName;
+    case SourceKind::Monitor:
+        if (targetIndex < 0 || static_cast<size_t>(targetIndex) >= state.monitors.size()) {
+            return false;
+        }
+        settings.monitor = state.monitors[static_cast<size_t>(targetIndex)].monitor;
+        settings.monitorName = state.monitors[static_cast<size_t>(targetIndex)].label;
+        settings.audioEnabled = false;
+        return settings.monitor != nullptr;
 
-    const int audioIndex = state.audioIndex;
-    if (audioIndex >= 1 && state.audioDevices.size() >= static_cast<size_t>(audioIndex)) {
-        const AudioInputDeviceEntry& device = state.audioDevices[static_cast<size_t>(audioIndex - 1)];
-        settings.audioDeviceId = device.id;
-        settings.audioDeviceName = device.friendlyName;
+    case SourceKind::Text:
+    default: {
+        // 入力欄の UTF-8 の文字列を、そのまま字幕の設定にする。
+        settings.text = state.textSettings;
+        settings.text.text = Utf8ToWide(state.textBuffer);
+        if (settings.text.text.empty()) {
+            // 空欄のままでも枠だけは置ける（真っ白なソースになる）ので、
+            // 分かりやすいように空白 1 つを入れておく。
+            settings.text.text = L" ";
+        }
+        const std::wstring font = Utf8ToWide(state.fontBuffer);
+        settings.text.fontFamily = font.empty() ? std::wstring(L"Meiryo") : font;
+        settings.audioEnabled = false;
+        return true;
     }
-    return !settings.devicePath.empty();
+    }
 }
 
 void App::ApplySourcePropertiesAndClose() {
     SourceSettings settings;
     if (!ReadSourceSettings(settings)) {
-        MessageBoxW(
-            m_hwnd,
-            L"取り込み対象を選んでください。\n（一覧が空のときは、ウィンドウやキャプチャデバイスを開いてから、もう一度試してみてください）",
-            L"MultiCapView (MCV)",
-            MB_OK | MB_ICONINFORMATION);
+        const wchar_t* message = m_sourceProperties.kind == SourceKind::Monitor
+            ? L"映すディスプレイを選んでください。\n（モニターが見つからないときは、接続を確認してもう一度開いてみてください）"
+            : L"取り込み対象を選んでください。\n（一覧が空のときは、ウィンドウやキャプチャデバイスを開いてから、もう一度試してみてください）";
+        MessageBoxW(m_hwnd, message, L"MultiCapView (MCV)", MB_OK | MB_ICONINFORMATION);
         return;
     }
     const int index = m_sourceProperties.sourceIndex;
@@ -3084,6 +3377,30 @@ bool App::ApplySourceSettings(int index, SourceSettings const& settings) {
             if (settings.audioEnabled) {
                 StartSourceAudio(newIndex);
             }
+            UpdateTitle();
+            Render();
+            return true;
+        }
+
+        if (settings.kind == SourceKind::Monitor) {
+            if (!CreateMonitorSourceItem(item, settings.monitor, settings.monitorName)) {
+                return false;
+            }
+            PlaceNewSource(item);
+            m_sources.push_back(std::move(item));
+            m_selectedIndex = static_cast<int>(m_sources.size()) - 1;
+            UpdateTitle();
+            Render();
+            return true;
+        }
+
+        if (settings.kind == SourceKind::Text) {
+            if (!CreateTextSourceItem(item, settings.text)) {
+                return false;
+            }
+            PlaceNewSource(item);
+            m_sources.push_back(std::move(item));
+            m_selectedIndex = static_cast<int>(m_sources.size()) - 1;
             UpdateTitle();
             Render();
             return true;
@@ -3142,6 +3459,51 @@ bool App::ApplySourceSettings(int index, SourceSettings const& settings) {
             } else {
                 StopSourceAudio(item);
             }
+        }
+    } else if (settings.kind == SourceKind::Monitor) {
+        auto* monitorSource = dynamic_cast<CaptureSource*>(item.capture.get());
+        const bool sameMonitor = monitorSource != nullptr && settings.monitor != nullptr &&
+                                 monitorSource->TargetMonitor() == settings.monitor;
+        if (!sameMonitor) {
+            // 別のディスプレイを先に開いてから差し替える（失敗したら元のソースはそのまま）。
+            SourceItem replacement;
+            CopySourceLayout(item, replacement);
+            if (!CreateMonitorSourceItem(replacement, settings.monitor, settings.monitorName)) {
+                return false;
+            }
+            StopSourceAudio(item, true);
+            if (item.capture) {
+                item.capture->Stop();
+            }
+            item.capture = std::move(replacement.capture);
+            item.audioId = 0;
+            item.audioDeviceId.clear();
+            item.audioDeviceName.clear();
+            item.audioSharedGraph = false;
+            item.audioEnabled = false;
+        }
+    } else if (settings.kind == SourceKind::Text) {
+        // すでに字幕のソースなら、作り直さずにテクスチャだけを更新する
+        // （位置・サイズ・トリミングをそのまま保てる）。
+        if (auto* textSource = dynamic_cast<TextSource*>(item.capture.get())) {
+            textSource->UpdateSettings(settings.text);
+            item.audioEnabled = false;
+        } else {
+            SourceItem replacement;
+            CopySourceLayout(item, replacement);
+            if (!CreateTextSourceItem(replacement, settings.text)) {
+                return false;
+            }
+            StopSourceAudio(item, true);
+            if (item.capture) {
+                item.capture->Stop();
+            }
+            item.capture = std::move(replacement.capture);
+            item.audioId = 0;
+            item.audioDeviceId.clear();
+            item.audioDeviceName.clear();
+            item.audioSharedGraph = false;
+            item.audioEnabled = false;
         }
     } else {
         auto* deviceSource = dynamic_cast<VideoDeviceSource*>(item.capture.get());
@@ -3203,106 +3565,225 @@ void App::BuildSourcePropertiesPanel() {
         state.requested = false;
         state.open = true;
         justOpened = true;
-        // メインウィンドウの真ん中に出す。
-        RECT client{};
-        GetClientRect(m_hwnd, &client);
-        const float panelWidth = 540.0f * m_imguiScale;
-        const float panelHeight = 330.0f * m_imguiScale;
-        const float x = (std::max)(
-            0.0f, (static_cast<float>(client.right - client.left) - panelWidth) * 0.5f);
-        const float y = (std::max)(
-            0.0f, (static_cast<float>(client.bottom - client.top) - panelHeight) * 0.5f);
-        ImGui::SetNextWindowPos(ImVec2(x, y), ImGuiCond_Always);
-        ImGui::SetNextWindowSize(ImVec2(panelWidth, panelHeight), ImGuiCond_Always);
+        state.resizeRequested = true;
     }
     if (!state.open) {
         return;
     }
 
+    // 種別によってパネルの大きさを変える（字幕は項目が多いので大きめ）。
+    float panelWidth = 540.0f;
+    float panelHeight = 340.0f;
+    if (state.kind == SourceKind::Text) {
+        panelWidth = 580.0f;
+        panelHeight = 520.0f;
+    } else if (state.kind == SourceKind::Monitor) {
+        panelWidth = 540.0f;
+        panelHeight = 330.0f;
+    }
+    if (state.resizeRequested) {
+        state.resizeRequested = false;
+        // メインウィンドウの真ん中に出す。
+        const float scaledWidth = panelWidth * m_imguiScale;
+        const float scaledHeight = panelHeight * m_imguiScale;
+        RECT client{};
+        GetClientRect(m_hwnd, &client);
+        const float x = (std::max)(
+            0.0f, (static_cast<float>(client.right - client.left) - scaledWidth) * 0.5f);
+        const float y = (std::max)(
+            0.0f, (static_cast<float>(client.bottom - client.top) - scaledHeight) * 0.5f);
+        ImGui::SetNextWindowPos(ImVec2(x, y), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(scaledWidth, scaledHeight), ImGuiCond_Always);
+    }
+
     bool open = true;
     if (ImGui::Begin(state.title.c_str(), &open,
             ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize)) {
-        ImGui::TextUnformatted("種別");
-        if (ImGui::RadioButton("ウィンドウ", state.windowMode)) {
-            if (!state.windowMode) {
-                state.windowMode = true;
-                state.audioChosenManually = false;
-                UpdateSourcePropertiesState();
+        // 「種別」の切り替え。ラジオを押したときだけ、一覧とヒントを作り直す。
+        const auto selectKind = [this, &state](SourceKind kind) {
+            if (state.kind == kind) {
+                return;
             }
+            state.kind = kind;
+            state.audioChosenManually = false;
+            state.targetIndex = -1;
+            state.resizeRequested = true;
+            UpdateSourcePropertiesState();
+        };
+
+        ImGui::TextUnformatted("種別");
+        if (ImGui::RadioButton("ウィンドウ", state.kind == SourceKind::Window)) {
+            selectKind(SourceKind::Window);
         }
         ImGui::SameLine();
-        if (ImGui::RadioButton("キャプチャデバイス", !state.windowMode)) {
-            if (state.windowMode) {
-                state.windowMode = false;
-                state.audioChosenManually = false;
-                UpdateSourcePropertiesState();
-            }
+        if (ImGui::RadioButton("キャプチャデバイス", state.kind == SourceKind::CaptureDevice)) {
+            selectKind(SourceKind::CaptureDevice);
+        }
+        ImGui::SameLine();
+        if (ImGui::RadioButton("画面全体", state.kind == SourceKind::Monitor)) {
+            selectKind(SourceKind::Monitor);
+        }
+        ImGui::SameLine();
+        if (ImGui::RadioButton("字幕", state.kind == SourceKind::Text)) {
+            selectKind(SourceKind::Text);
         }
 
-        ImGui::TextUnformatted("取り込み対象");
-        ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x);
-        char const* targetPreview =
-            (state.targetIndex >= 0 &&
-                state.targetIndex < static_cast<int>(state.targetLabels.size()))
-            ? state.targetLabels[static_cast<size_t>(state.targetIndex)].c_str()
-            : "";
-        if (ImGui::BeginCombo("##target", targetPreview, ImGuiComboFlags_HeightLarge)) {
-            for (int i = 0; i < static_cast<int>(state.targetLabels.size()); ++i) {
-                const bool selected = i == state.targetIndex;
-                if (ImGui::Selectable(state.targetLabels[static_cast<size_t>(i)].c_str(), selected)) {
-                    if (state.targetIndex != i) {
-                        state.targetIndex = i;
-                        if (!state.windowMode && !state.audioChosenManually) {
-                            AutoPairSourcePropertiesAudio();
-                        }
-                        UpdateSourcePropertiesHint();
-                    }
-                }
-                if (selected) {
-                    ImGui::SetItemDefaultFocus();
-                }
-            }
-            ImGui::EndCombo();
-        }
-        ImGui::PopItemWidth();
-
-        ImGui::Checkbox("音声を出力する", &state.audioEnabled);
-
-        ImGui::TextUnformatted("音声入力デバイス");
-        ImGui::BeginDisabled(state.windowMode);
-        ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x);
-        char const* audioPreview =
-            (state.audioIndex >= 0 &&
-                state.audioIndex < static_cast<int>(state.audioLabels.size()))
-            ? state.audioLabels[static_cast<size_t>(state.audioIndex)].c_str()
-            : "";
-        if (ImGui::BeginCombo("##audio", audioPreview, ImGuiComboFlags_HeightLarge)) {
-            for (int i = 0; i < static_cast<int>(state.audioLabels.size()); ++i) {
-                const bool selected = i == state.audioIndex;
-                if (ImGui::Selectable(state.audioLabels[static_cast<size_t>(i)].c_str(), selected)) {
-                    if (state.audioIndex != i) {
-                        state.audioIndex = i;
-                        // ユーザーが選んだら、デバイスを変えても自動で選び直さない。
-                        state.audioChosenManually = true;
-                        UpdateSourcePropertiesHint();
-                    }
-                }
-                if (selected) {
-                    ImGui::SetItemDefaultFocus();
-                }
-            }
-            ImGui::EndCombo();
-        }
-        ImGui::PopItemWidth();
-        ImGui::EndDisabled();
-
-        ImGui::TextWrapped("%s", state.hintText.c_str());
-
-        // OK / キャンセルは右下（旧画面のレイアウトと同じ並び）。
+        // OK / キャンセルのぶんを残して、中身はスクロールできるようにする。
         const float buttonHeight = 28.0f * m_imguiScale;
         const float okWidth = 108.0f * m_imguiScale;
         const float cancelWidth = 100.0f * m_imguiScale;
         const float spacing = ImGui::GetStyle().ItemSpacing.x;
+        const float footerHeight =
+            buttonHeight + ImGui::GetStyle().ItemSpacing.y + ImGui::GetStyle().WindowPadding.y;
+        ImGui::BeginChild("##body", ImVec2(0.0f, -footerHeight), ImGuiChildFlags_None);
+
+        // ウィンドウ / キャプチャデバイス / 画面全体は「取り込み対象」を選ぶ。
+        if (state.kind != SourceKind::Text) {
+            ImGui::TextUnformatted("取り込み対象");
+            ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x);
+            char const* targetPreview =
+                (state.targetIndex >= 0 &&
+                    state.targetIndex < static_cast<int>(state.targetLabels.size()))
+                ? state.targetLabels[static_cast<size_t>(state.targetIndex)].c_str()
+                : "";
+            if (ImGui::BeginCombo("##target", targetPreview, ImGuiComboFlags_HeightLarge)) {
+                for (int i = 0; i < static_cast<int>(state.targetLabels.size()); ++i) {
+                    const bool selected = i == state.targetIndex;
+                    if (ImGui::Selectable(state.targetLabels[static_cast<size_t>(i)].c_str(), selected)) {
+                        if (state.targetIndex != i) {
+                            state.targetIndex = i;
+                            if (state.kind == SourceKind::CaptureDevice && !state.audioChosenManually) {
+                                AutoPairSourcePropertiesAudio();
+                            }
+                            UpdateSourcePropertiesHint();
+                        }
+                    }
+                    if (selected) {
+                        ImGui::SetItemDefaultFocus();
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::PopItemWidth();
+
+            if (state.kind == SourceKind::Monitor) {
+                ImGui::Spacing();
+                ImGui::TextUnformatted("音声");
+                // 画面全体は単一アプリの音声でも録音デバイスでもないので、音声の欄は使えない。
+                bool audioPlaceholder = false;
+                ImGui::BeginDisabled();
+                ImGui::Checkbox("音声を出力する", &audioPlaceholder);
+                ImGui::EndDisabled();
+                ImGui::TextDisabled("（画面全体は音声なし）画面全体の音はまだ取り込めません。");
+            }
+        }
+
+        // 音声はウィンドウ（そのアプリの音）とキャプチャデバイス（録音デバイス）だけ。
+        if (state.kind == SourceKind::Window || state.kind == SourceKind::CaptureDevice) {
+            ImGui::Checkbox("音声を出力する", &state.audioEnabled);
+
+            ImGui::TextUnformatted("音声入力デバイス");
+            ImGui::BeginDisabled(state.kind == SourceKind::Window);
+            ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x);
+            char const* audioPreview =
+                (state.audioIndex >= 0 &&
+                    state.audioIndex < static_cast<int>(state.audioLabels.size()))
+                ? state.audioLabels[static_cast<size_t>(state.audioIndex)].c_str()
+                : "";
+            if (ImGui::BeginCombo("##audio", audioPreview, ImGuiComboFlags_HeightLarge)) {
+                for (int i = 0; i < static_cast<int>(state.audioLabels.size()); ++i) {
+                    const bool selected = i == state.audioIndex;
+                    if (ImGui::Selectable(state.audioLabels[static_cast<size_t>(i)].c_str(), selected)) {
+                        if (state.audioIndex != i) {
+                            state.audioIndex = i;
+                            // ユーザーが選んだら、デバイスを変えても自動で選び直さない。
+                            state.audioChosenManually = true;
+                            UpdateSourcePropertiesHint();
+                        }
+                    }
+                    if (selected) {
+                        ImGui::SetItemDefaultFocus();
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::PopItemWidth();
+            ImGui::EndDisabled();
+        }
+
+        // 字幕の設定。
+        if (state.kind == SourceKind::Text) {
+            TextSettings& text = state.textSettings;
+
+            ImGui::TextUnformatted("字幕テキスト（改行できます）");
+            ImGui::InputTextMultiline(
+                "##text",
+                state.textBuffer,
+                IM_ARRAYSIZE(state.textBuffer),
+                ImVec2(-1.0f, 72.0f * m_imguiScale));
+
+            ImGui::TextUnformatted("フォント");
+            const float comboWidth = ImGui::GetContentRegionAvail().x * 0.55f;
+            ImGui::PushItemWidth(comboWidth);
+            if (ImGui::BeginCombo("##fontCombo", state.fontBuffer,
+                    ImGuiComboFlags_HeightRegular)) {
+                for (size_t i = 0; i < state.fontChoices.size(); ++i) {
+                    std::string const& name = state.fontChoices[i];
+                    const bool selected = (name == state.fontBuffer);
+                    if (ImGui::Selectable(name.c_str(), selected)) {
+                        CopyUtf8ToBuffer(name, state.fontBuffer, IM_ARRAYSIZE(state.fontBuffer));
+                    }
+                    if (selected) {
+                        ImGui::SetItemDefaultFocus();
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::PopItemWidth();
+            ImGui::SameLine();
+            ImGui::PushItemWidth(-1.0f);
+            ImGui::InputText("##fontName", state.fontBuffer, IM_ARRAYSIZE(state.fontBuffer));
+            ImGui::SetItemTooltip("フォント名を直接入力してもOK（例: Meiryo, Yu Gothic UI）");
+            ImGui::PopItemWidth();
+
+            ImGui::SliderFloat("文字サイズ", &text.fontSize, 16.0f, 160.0f, "%.0f");
+            ImGui::Checkbox("太字", &text.bold);
+            ImGui::SameLine();
+            ImGui::Checkbox("斜体", &text.italic);
+
+            ImGui::TextUnformatted("揃え");
+            if (ImGui::RadioButton("左", text.alignment == 0)) {
+                text.alignment = 0;
+            }
+            ImGui::SameLine();
+            if (ImGui::RadioButton("中央", text.alignment == 1)) {
+                text.alignment = 1;
+            }
+            ImGui::SameLine();
+            if (ImGui::RadioButton("右", text.alignment == 2)) {
+                text.alignment = 2;
+            }
+
+            const ImGuiColorEditFlags colorFlags =
+                ImGuiColorEditFlags_AlphaBar | ImGuiColorEditFlags_AlphaPreviewHalf;
+            ImGui::ColorEdit4("文字色", text.textColor, colorFlags);
+            ImGui::SliderFloat("縁取りの太さ", &text.outlineWidth, 0.0f, 16.0f, "%.1f");
+            ImGui::ColorEdit4("縁取り色", text.outlineColor, colorFlags);
+            ImGui::ColorEdit4("背景色", text.backgroundColor, colorFlags);
+
+            ImGui::Spacing();
+            ImGui::TextWrapped(
+                "背景色のアルファ（A）を 0 にすると、文字と縁取りだけになります。");
+        }
+
+        if (!state.hintText.empty()) {
+            ImGui::Spacing();
+            ImGui::TextWrapped("%s", state.hintText.c_str());
+        }
+
+        ImGui::EndChild();
+
+        // OK / キャンセルは右下（旧画面のレイアウトと同じ並び）。
         ImGui::SetCursorPosY(
             ImGui::GetWindowHeight() - buttonHeight - ImGui::GetStyle().WindowPadding.y);
         const float offsetX = (std::max)(
@@ -3323,11 +3804,15 @@ void App::BuildSourcePropertiesPanel() {
         }
 
         // Enter = OK、Esc = キャンセル（旧画面のダイアログ式のキー操作）。
-        // ドロップダウンを開いている間は、その選択操作に譲る。
-        const bool comboOpen =
-            ImGui::IsPopupOpen("##target") || ImGui::IsPopupOpen("##audio");
+        // ドロップダウンを開いている間と、字幕の入力中（複数行）はその操作に譲る。
+        // （コンボは子ウィンドウの中にあるので、ID ではなく「開いているポップアップがあるか」で見る）
+        const bool comboOpen = ImGui::IsPopupOpen(
+            nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
         if (!comboOpen) {
-            if (!ImGui::IsAnyItemFocused() &&
+            const bool typing =
+                ImGui::IsAnyItemActive() &&
+                (state.kind == SourceKind::Text || ImGui::IsAnyItemFocused());
+            if (!typing && !ImGui::IsAnyItemFocused() &&
                 (ImGui::IsKeyPressed(ImGuiKey_Enter) ||
                     ImGui::IsKeyPressed(ImGuiKey_KeypadEnter))) {
                 m_propertiesAction = 1;

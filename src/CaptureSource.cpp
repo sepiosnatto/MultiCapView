@@ -79,25 +79,39 @@ CaptureSource::~CaptureSource() {
     Stop();
 }
 
-void CaptureSource::Start(wgdd::IDirect3DDevice const& rtDevice, ID3D11Device* d3dDevice, HWND target, std::wstring title) {
-    if (!rtDevice || !d3dDevice || !target) {
-        throw hresult_error(E_INVALIDARG, L"キャプチャの初期化引数が不正です。");
-    }
+void CaptureSource::Prepare(
+    wgdd::IDirect3DDevice const& rtDevice,
+    ID3D11Device* d3dDevice,
+    std::wstring title) {
     if (m_framePool) {
         Stop();
     }
 
     m_rtDevice = rtDevice;
     m_d3dDevice = d3dDevice;
-    m_target = target;
+    m_target = nullptr;
+    m_monitor = nullptr;
     m_processId = 0;
-    GetWindowThreadProcessId(target, &m_processId);
     m_title = std::move(title);
     m_closed.store(false);
     m_stopped.store(false);
     m_recreateRequested.store(false);
     m_recreateAttempts = 0;
     m_nextRecreateAttemptTick = 0;
+}
+
+void CaptureSource::Start(
+    wgdd::IDirect3DDevice const& rtDevice,
+    ID3D11Device* d3dDevice,
+    HWND target,
+    std::wstring title) {
+    if (!rtDevice || !d3dDevice || !target) {
+        throw hresult_error(E_INVALIDARG, L"キャプチャの初期化引数が不正です。");
+    }
+
+    Prepare(rtDevice, d3dDevice, std::move(title));
+    m_target = target;
+    GetWindowThreadProcessId(target, &m_processId);
 
     // HWND から GraphicsCaptureItem を作る（Win32 用の interop）。
     auto interop = get_activation_factory<wgc::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
@@ -106,9 +120,35 @@ void CaptureSource::Start(wgdd::IDirect3DDevice const& rtDevice, ID3D11Device* d
         guid_of<wgc::GraphicsCaptureItem>(),
         put_abi(m_item)));
 
+    BeginCaptureItem();
+}
+
+void CaptureSource::StartMonitor(
+    wgdd::IDirect3DDevice const& rtDevice,
+    ID3D11Device* d3dDevice,
+    HMONITOR monitor,
+    std::wstring title) {
+    if (!rtDevice || !d3dDevice || monitor == nullptr) {
+        throw hresult_error(E_INVALIDARG, L"画面全体キャプチャの初期化引数が不正です。");
+    }
+
+    Prepare(rtDevice, d3dDevice, std::move(title));
+    m_monitor = monitor;
+
+    // HMONITOR から GraphicsCaptureItem を作る（モニター全体のキャプチャ）。
+    auto interop = get_activation_factory<wgc::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
+    check_hresult(interop->CreateForMonitor(
+        monitor,
+        guid_of<wgc::GraphicsCaptureItem>(),
+        put_abi(m_item)));
+
+    BeginCaptureItem();
+}
+
+void CaptureSource::BeginCaptureItem() {
     const auto itemSize = m_item.Size();
     if (itemSize.Width <= 0 || itemSize.Height <= 0) {
-        throw hresult_error(E_INVALIDARG, L"対象ウィンドウのサイズが 0 です。");
+        throw hresult_error(E_INVALIDARG, L"対象のサイズが 0 です。");
     }
     m_poolWidth.store(itemSize.Width);
     m_poolHeight.store(itemSize.Height);
@@ -212,6 +252,7 @@ void CaptureSource::Stop() {
     m_framePool = nullptr;
     m_item = nullptr;
     m_target = nullptr;
+    m_monitor = nullptr;
     m_processId = 0;
     m_d3dDevice = nullptr;
 }

@@ -70,6 +70,14 @@ float4 PSTexture(VSOut i) : SV_Target
     return float4(c.rgb, 1.0);
 }
 
+// 字幕ソース用。Direct2D が作った「プリマルチプライド」のアルファ付きテクスチャを
+// そのまま返し、ブレンド（ONE / INV_SRC_ALPHA）で重ねる。
+// プリマルチプライドのままバイリニアで拡大しても、透明部分が黒ずまない。
+float4 PSTextureAlpha(VSOut i) : SV_Target
+{
+    return g_texture.Sample(g_sampler, ClampUvToCrop(i.uv, TexelSize()));
+}
+
 cbuffer ColorCB : register(b1)
 {
     float4 g_color;
@@ -334,11 +342,13 @@ void Renderer::Shutdown() {
     m_samplerLinear = nullptr;
     m_samplerPoint = nullptr;
     m_blend = nullptr;
+    m_blendPremultiplied = nullptr;
     m_raster = nullptr;
     m_colorCB = nullptr;
     m_rectCB = nullptr;
     m_psSolid = nullptr;
     m_psTexture = nullptr;
+    m_psTextureAlpha = nullptr;
     m_psBicubic = nullptr;
     m_psLanczos3 = nullptr;
     m_psNisSharpen = nullptr;
@@ -467,6 +477,21 @@ bool Renderer::CreatePipeline() {
         return false;
     }
 
+    // 字幕（アルファ付き）用のピクセルシェーダー。コンパイルできなかったときは
+    // nullptr のままにし、DrawTextureAlpha は通常の描画（不透明）に落とす。
+    {
+        std::string alphaError;
+        winrt::com_ptr<ID3DBlob> alphaBlob;
+        if (CompileShader("PSTextureAlpha", "ps_5_0", alphaBlob.put(), alphaError)) {
+            if (FAILED(m_device->CreatePixelShader(
+                    alphaBlob->GetBufferPointer(), alphaBlob->GetBufferSize(), nullptr, m_psTextureAlpha.put()))) {
+                m_psTextureAlpha = nullptr;
+            }
+        } else {
+            m_psTextureAlpha = nullptr;
+        }
+    }
+
     // --- 高品質スケーリング用のピクセルシェーダー ---
     // どれか 1 つがコンパイルできない環境でもアプリは起動できるようにする
     // （そのモードを選んだときはバイリニアで描画する）。
@@ -530,6 +555,24 @@ bool Renderer::CreatePipeline() {
     rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
     rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
     hr = m_device->CreateBlendState(&blendDesc, m_blend.put());
+    if (FAILED(hr)) {
+        return false;
+    }
+
+    // プリマルチプライドのアルファ用のブレンド（字幕ソース）。
+    D3D11_BLEND_DESC premultipliedDesc{};
+    premultipliedDesc.AlphaToCoverageEnable = FALSE;
+    premultipliedDesc.IndependentBlendEnable = FALSE;
+    auto& preRt = premultipliedDesc.RenderTarget[0];
+    preRt.BlendEnable = TRUE;
+    preRt.SrcBlend = D3D11_BLEND_ONE;
+    preRt.DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    preRt.BlendOp = D3D11_BLEND_OP_ADD;
+    preRt.SrcBlendAlpha = D3D11_BLEND_ONE;
+    preRt.DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    preRt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    preRt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    hr = m_device->CreateBlendState(&premultipliedDesc, m_blendPremultiplied.put());
     if (FAILED(hr)) {
         return false;
     }
@@ -648,6 +691,18 @@ void Renderer::UpdateColorConstant(float const color[4]) {
 }
 
 void Renderer::DrawTexture(ID3D11ShaderResourceView* srv, RectF const& dest, RectF const& uv) {
+    DrawTextureInternal(srv, dest, uv, false);
+}
+
+void Renderer::DrawTextureAlpha(ID3D11ShaderResourceView* srv, RectF const& dest, RectF const& uv) {
+    DrawTextureInternal(srv, dest, uv, true);
+}
+
+void Renderer::DrawTextureInternal(
+    ID3D11ShaderResourceView* srv,
+    RectF const& dest,
+    RectF const& uv,
+    bool alpha) {
     if (!m_context || !srv) {
         return;
     }
@@ -656,6 +711,11 @@ void Renderer::DrawTexture(ID3D11ShaderResourceView* srv, RectF const& dest, Rec
     }
     if (uv.Width() <= 0.0f || uv.Height() <= 0.0f) {
         return;
+    }
+    // アルファ付きの描画は専用のピクセルシェーダーとブレンドが要る。
+    // 用意できていない環境では、従来の不透明な描画に落とす（何も映らないよりはよい）。
+    if (alpha && (!m_psTextureAlpha || !m_blendPremultiplied)) {
+        alpha = false;
     }
 
     UpdateRectConstant(dest, uv);
@@ -670,33 +730,37 @@ void Renderer::DrawTexture(ID3D11ShaderResourceView* srv, RectF const& dest, Rec
     // 補間モードに応じてピクセルシェーダーとサンプラーを選ぶ。
     // 手動でテクセルを拾うモード（バイキュービック / ランツォシュ-3 / NIS）は
     // 正確な点サンプルが必要なので、必ず POINT サンプラーと組み合わせる。
-    ID3D11PixelShader* pixelShader = m_psTexture.get();
+    // アルファ付き（字幕）は、アルファを保つシェーダーとバイリニアに固定する
+    // （文字は拡大しても十分滑らかで、透明部分を黒ずませないため）。
+    ID3D11PixelShader* pixelShader = alpha ? m_psTextureAlpha.get() : m_psTexture.get();
     ID3D11SamplerState* sampler = m_samplerLinear.get();
-    switch (m_scaleMode) {
-    case ScaleMode::NearestNeighbor:
-        sampler = m_samplerPoint.get();
-        break;
-    case ScaleMode::Bicubic:
-        if (m_psBicubic) {
-            pixelShader = m_psBicubic.get();
+    if (!alpha) {
+        switch (m_scaleMode) {
+        case ScaleMode::NearestNeighbor:
             sampler = m_samplerPoint.get();
+            break;
+        case ScaleMode::Bicubic:
+            if (m_psBicubic) {
+                pixelShader = m_psBicubic.get();
+                sampler = m_samplerPoint.get();
+            }
+            break;
+        case ScaleMode::Lanczos3:
+            if (m_psLanczos3) {
+                pixelShader = m_psLanczos3.get();
+                sampler = m_samplerPoint.get();
+            }
+            break;
+        case ScaleMode::NisSharpen:
+            if (m_psNisSharpen) {
+                pixelShader = m_psNisSharpen.get();
+                sampler = m_samplerPoint.get();
+            }
+            break;
+        case ScaleMode::Bilinear:
+        default:
+            break;
         }
-        break;
-    case ScaleMode::Lanczos3:
-        if (m_psLanczos3) {
-            pixelShader = m_psLanczos3.get();
-            sampler = m_samplerPoint.get();
-        }
-        break;
-    case ScaleMode::NisSharpen:
-        if (m_psNisSharpen) {
-            pixelShader = m_psNisSharpen.get();
-            sampler = m_samplerPoint.get();
-        }
-        break;
-    case ScaleMode::Bilinear:
-    default:
-        break;
     }
     if (!sampler) {
         sampler = m_samplerLinear.get();
@@ -705,8 +769,19 @@ void Renderer::DrawTexture(ID3D11ShaderResourceView* srv, RectF const& dest, Rec
         m_context->PSSetSamplers(0, 1, &sampler);
     }
 
+    // プリマルチプライドのアルファは ONE / INV_SRC_ALPHA で重ねる。
+    const float blendFactor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    if (alpha && m_blendPremultiplied) {
+        m_context->OMSetBlendState(m_blendPremultiplied.get(), blendFactor, 0xFFFFFFFF);
+    }
+
     m_context->PSSetShader(pixelShader, nullptr, 0);
     m_context->Draw(4, 0);
+
+    if (alpha) {
+        // 後続の描画のために元のブレンドへ戻す。
+        m_context->OMSetBlendState(m_blend.get(), blendFactor, 0xFFFFFFFF);
+    }
 
     // 後続の描画のために SRV を外しておく
     ID3D11ShaderResourceView* none[1] = { nullptr };

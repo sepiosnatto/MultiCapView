@@ -1,9 +1,10 @@
 // MultiCapView (MCV) - キャンバスに並べる「ソース」の共通インターフェース
 //
-// ソースは 2 種類ある。
-//   - CaptureSource     … ウィンドウ（Windows.Graphics.Capture）
+// ソースは 3 種類ある。
+//   - CaptureSource     … ウィンドウ / 画面全体（Windows.Graphics.Capture）
 //   - VideoDeviceSource … 映像キャプチャデバイス（DirectShow。ゲーム機の USB キャプチャボード・Web カメラなど）
-// App はこのインターフェースだけを通して両方を同じように扱う（描画・移動・リサイズ・
+//   - TextSource        … 字幕（Direct2D + DirectWrite で描いたアルファ付きの文字）
+// App はこのインターフェースだけを通してどれも同じように扱う（描画・移動・リサイズ・
 // トリミング・補間モードはソースの種類を区別しない）。
 #pragma once
 
@@ -35,6 +36,10 @@ public:
 
     // 映像のアスペクト比（幅 / 高さ）。最初のフレームまでは推定値。
     virtual float ContentAspect() const = 0;
+
+    // テクスチャがアルファ付き（プリマルチプライド）か。
+    // true のソース（字幕）は、Renderer が ONE / INV_SRC_ALPHA のブレンドで重ねる。
+    virtual bool HasAlpha() const noexcept { return false; }
 
     // 描画スレッドから毎フレーム呼ぶ。最新フレームを内部テクスチャへコピーし、その SRV を返す。
     // まだフレームが来ていなければ nullptr。

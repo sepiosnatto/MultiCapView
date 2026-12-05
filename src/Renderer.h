@@ -38,6 +38,12 @@ public:
         ID3D11ShaderResourceView* srv,
         RectF const& dest,
         RectF const& uv = RectF{ 0.0f, 0.0f, 1.0f, 1.0f });
+    // アルファ付き（プリマルチプライド）のテクスチャを、下のソースに透かして描く。
+    // 字幕ソースに使う（ブレンドを ONE / INV_SRC_ALPHA に切り替える）。
+    void DrawTextureAlpha(
+        ID3D11ShaderResourceView* srv,
+        RectF const& dest,
+        RectF const& uv = RectF{ 0.0f, 0.0f, 1.0f, 1.0f });
     void DrawSolid(RectF const& dest, float const color[4]);
     // Present の HRESULT を返す（DXGI_STATUS_OCCLUDED は呼び出し側で待つ）。
     HRESULT EndFrame();
@@ -59,6 +65,12 @@ private:
 
     void UpdateRectConstant(RectF const& dest, RectF const& uv);
     void UpdateColorConstant(float const color[4]);
+    // DrawTexture / DrawTextureAlpha の共通部分。alpha = true でプリマルチプライドのブレンド。
+    void DrawTextureInternal(
+        ID3D11ShaderResourceView* srv,
+        RectF const& dest,
+        RectF const& uv,
+        bool alpha);
 
     winrt::com_ptr<ID3D11Device> m_device;
     winrt::com_ptr<ID3D11DeviceContext> m_context;
@@ -67,6 +79,7 @@ private:
 
     winrt::com_ptr<ID3D11VertexShader> m_vs;
     winrt::com_ptr<ID3D11PixelShader> m_psTexture;
+    winrt::com_ptr<ID3D11PixelShader> m_psTextureAlpha; // 字幕（アルファ付き）用
     winrt::com_ptr<ID3D11PixelShader> m_psSolid;
     // 高品質スケーリング用（コンパイルに失敗したものは nullptr のまま = バイリニアで描く）
     winrt::com_ptr<ID3D11PixelShader> m_psBicubic;
@@ -77,6 +90,8 @@ private:
     winrt::com_ptr<ID3D11SamplerState> m_samplerLinear;
     winrt::com_ptr<ID3D11SamplerState> m_samplerPoint;
     winrt::com_ptr<ID3D11BlendState> m_blend;
+    // プリマルチプライドのアルファ用（SrcBlend = ONE / DestBlend = INV_SRC_ALPHA）
+    winrt::com_ptr<ID3D11BlendState> m_blendPremultiplied;
     winrt::com_ptr<ID3D11RasterizerState> m_raster;
 
     UINT m_width = 0;

@@ -1,4 +1,4 @@
-// MultiCapView (MCV) - 1 つのウィンドウのキャプチャ
+// MultiCapView (MCV) - 1 つのウィンドウ / モニター（画面全体）のキャプチャ
 // Windows.Graphics.Capture でウィンドウの映像を取得し、D3D11 テクスチャとして
 // 描画スレッドに渡す。フレームの受け取りはキャプチャ専用スレッドで行うため、
 // フレームの受け渡しは mutex で保護している。
@@ -23,9 +23,19 @@ public:
 
     // 失敗すると winrt::hresult_error を投げる。
     void Start(wgdd::IDirect3DDevice const& rtDevice, ID3D11Device* d3dDevice, HWND target, std::wstring title);
+    // モニター全体（画面全体）のキャプチャを始める。ウィンドウと同じ仕組み（WGC / D3D11）を
+    // そのまま使うので、Recreate やフレームのコピーも共通の道筋で動く。
+    // 失敗すると winrt::hresult_error を投げる。
+    void StartMonitor(
+        wgdd::IDirect3DDevice const& rtDevice,
+        ID3D11Device* d3dDevice,
+        HMONITOR monitor,
+        std::wstring title);
     void Stop() override;
 
     HWND TargetWindow() const noexcept override { return m_target; }
+    // 画面全体（モニター）のソースなら対象の HMONITOR。ウィンドウのソースは nullptr。
+    HMONITOR TargetMonitor() const noexcept { return m_monitor; }
     DWORD ProcessId() const noexcept override { return m_processId; }
     std::wstring const& Title() const noexcept override { return m_title; }
     bool IsClosed() const noexcept override { return m_closed.load(); }
@@ -38,6 +48,11 @@ public:
     ID3D11ShaderResourceView* AcquireLatest(ID3D11DeviceContext* context, ID3D11Device* device) override;
 
 private:
+    // Start / StartMonitor の共通部分（キャプチャアイテムを作ったあとの準備）。
+    void BeginCaptureItem();
+    // キャプチャアイテムを作る前の初期化（Start と StartMonitor で共通）。
+    void Prepare(wgdd::IDirect3DDevice const& rtDevice, ID3D11Device* d3dDevice, std::wstring title);
+
     void OnFrameArrived(wgc::Direct3D11CaptureFramePool const& pool, winrt::Windows::Foundation::IInspectable const& args);
     void ProcessFrame(wgc::Direct3D11CaptureFramePool const& pool);
     void WaitForCallbackIdle();
@@ -62,6 +77,7 @@ private:
     ID3D11Device* m_d3dDevice = nullptr; // Renderer が所有。ここでは所有しない。
 
     HWND m_target = nullptr;
+    HMONITOR m_monitor = nullptr; // 画面全体のソースのときの対象（ウィンドウのときは nullptr）
     DWORD m_processId = 0;
     std::wstring m_title;
     winrt::event_token m_frameArrivedToken{};

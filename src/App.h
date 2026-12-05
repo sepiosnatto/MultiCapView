@@ -7,6 +7,8 @@
 #include "AudioMixer.h"
 #include "WindowPicker.h"
 #include "VideoDeviceSource.h"
+#include "MonitorList.h"
+#include "TextSource.h"
 
 namespace mcv {
 
@@ -31,8 +33,10 @@ private:
 
     // ソースの取り込み元の種類（ソースプロパティの「種別」）
     enum class SourceKind {
-        Window,
-        CaptureDevice,
+        Window,        // ウィンドウ（Windows.Graphics.Capture）
+        CaptureDevice, // 映像キャプチャデバイス（DirectShow）
+        Monitor,       // 画面全体（モニター全体のキャプチャ）
+        Text,          // 字幕（Direct2D + DirectWrite の透過文字）
     };
 
     struct SourceItem {
@@ -125,12 +129,19 @@ private:
 
     // ソースの生成（キャプチャ開始まで）。失敗したらエラーを出して false を返す。
     bool CreateWindowSourceItem(SourceItem& item, WindowEntry const& entry);
+    bool CreateMonitorSourceItem(SourceItem& item, HMONITOR monitor, std::wstring const& monitorName);
+    bool CreateTextSourceItem(SourceItem& item, TextSettings const& settings);
     bool CreateDeviceSourceItem(
         SourceItem& item,
         VideoDeviceEntry const& entry,
         std::wstring const& audioDeviceId,
         std::wstring const& audioDeviceName,
         bool audioEnabled);
+
+    // そのソースが音声を出せるか（ウィンドウ／キャプチャデバイスのみ。画面全体・字幕は音声なし）。
+    static bool SourceSupportsAudio(SourceItem const& item);
+    // そのソースの「種別」（編集画面の初期表示に使う）。
+    static SourceKind SourceItemKind(SourceItem const& item);
 
     // ------------------------------------------------------------------
     // ソースプロパティ（「ソース追加...」と右クリックの「ソースプロパティ...」で共通）
@@ -140,8 +151,11 @@ private:
         SourceKind kind = SourceKind::Window;
         HWND window = nullptr;
         std::wstring windowTitle;
+        HMONITOR monitor = nullptr;
+        std::wstring monitorName;
         std::wstring devicePath;
         std::wstring deviceName;
+        TextSettings text;
         bool audioEnabled = false;
         std::wstring audioDeviceId;
         std::wstring audioDeviceName;
@@ -154,11 +168,12 @@ private:
         // 編集しているソース（m_sources の添え字）。-1 なら新規追加。
         int sourceIndex = -1;
 
-        bool windowMode = true;           // 「種別」ラジオの状態
-        bool audioChosenManually = false; // 音声デバイスをユーザーが選んだか（自動ペアリングを止める）
-        int targetIndex = -1;             // 対象の選択行（windows / devices への添え字）
-        int audioIndex = 0;               // 音声の選択行（0 = なし／固定表示、1〜 = audioDevices の添え字 + 1）
-        bool audioEnabled = false;        // 「音声を出力する」チェック
+        SourceKind kind = SourceKind::Window; // 「種別」ラジオの状態
+        bool audioChosenManually = false;     // 音声デバイスをユーザーが選んだか（自動ペアリングを止める）
+        int targetIndex = -1;                 // 対象の選択行（windows / devices / monitors への添え字）
+        int audioIndex = 0;                   // 音声の選択行（0 = なし／固定表示、1〜 = audioDevices の添え字 + 1）
+        bool audioEnabled = false;            // 「音声を出力する」チェック
+        bool resizeRequested = false;         // 種別でパネルの大きさが変わるときに次のフレームで適用
 
         std::string title;    // パネルのタイトル（UTF-8、「##SourceProperties」を含む）
         std::string hintText; // ヒント文（UTF-8）
@@ -169,10 +184,19 @@ private:
         std::vector<WindowEntry> windows;
         std::vector<VideoDeviceEntry> devices;
         std::vector<AudioInputDeviceEntry> audioDevices;
+        std::vector<MonitorEntry> monitors;
+
+        // 字幕の設定（編集用）。色や字体はここを直接いじり、OK で TextSource へ渡す。
+        TextSettings textSettings;
+        // ImGui の入力欄は UTF-8 の文字列を使うので、テキストとフォント名はここで持つ。
+        char textBuffer[2048] = {};
+        char fontBuffer[128] = {};
+        // フォント選択コンボに並べる候補（日本語が使える代表的なフォント）。
+        std::vector<std::string> fontChoices;
     };
 
-    // index < 0 なら新規追加の画面を開く。
-    void ShowSourceProperties(int index);
+    // index < 0 なら新規追加の画面を開く。initialKind は新規のときの「種別」の初期値。
+    void ShowSourceProperties(int index, SourceKind initialKind = SourceKind::Window);
     void CloseSourcePropertiesWindow();
     void PopulateSourcePropertiesTargets();
     void PopulateSourcePropertiesAudio();
