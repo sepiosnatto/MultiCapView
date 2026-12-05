@@ -47,6 +47,27 @@ constexpr UINT kCommandScaleBicubic = 1203;
 constexpr UINT kCommandScaleLanczos3 = 1204;
 constexpr UINT kCommandScaleNisSharpen = 1205;
 
+// モーダルループ（メニュー操作中・ウィンドウの移動／リサイズ中）の描画用タイマー。
+// その間はメインループの Render() が回らないので、タイマーで描き続けて映像を止めない。
+constexpr UINT_PTR kModalRenderTimerId = 1;
+// USER_TIMER_MINIMUM（10ms）以上にする（それより短い値は OS が切り上げる）。
+constexpr UINT kModalRenderIntervalMs = 16;
+
+// Render() の再入防止用。フレームの途中で WM_SIZE / WM_PAINT / WM_TIMER が配送されて
+// Render() が入れ子で呼ばれることがあるため、内側の呼び出しは即 return する。
+// 早期 return がいくつもあるので、スコープを抜けたら必ず false に戻るようにする。
+class RenderGuard {
+public:
+    explicit RenderGuard(bool& flag) noexcept : m_flag(flag) { m_flag = true; }
+    ~RenderGuard() { m_flag = false; }
+
+    RenderGuard(RenderGuard const&) = delete;
+    RenderGuard& operator=(RenderGuard const&) = delete;
+
+private:
+    bool& m_flag;
+};
+
 constexpr float kBorderThickness = 1.5f;
 constexpr float kCropEdgeBand = 10.0f; // Alt + ドラッグで辺を掴む範囲（ピクセル）
 constexpr float kMinCropSpan = 0.05f;  // クロップ後の最小の幅・高さ（テクスチャ比）
@@ -595,6 +616,44 @@ LRESULT App::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
         OnDestroy();
         return 0;
 
+    // メニューバーを開いている間・ウィンドウを移動／リサイズしている間は、
+    // DispatchMessageW の内側のモーダルループに入ってメインループが止まる。
+    // その間もタイマーで描画して、キャプチャ映像が止まらないようにする。
+    case WM_ENTERMENULOOP:
+        ++m_menuLoopDepth;
+        UpdateModalRenderTimer();
+        return 0;
+
+    case WM_EXITMENULOOP:
+        if (m_menuLoopDepth > 0) {
+            --m_menuLoopDepth;
+        } else {
+            m_menuLoopDepth = 0;
+        }
+        UpdateModalRenderTimer();
+        return 0;
+
+    case WM_ENTERSIZEMOVE:
+        ++m_sizeMoveDepth;
+        UpdateModalRenderTimer();
+        return 0;
+
+    case WM_EXITSIZEMOVE:
+        if (m_sizeMoveDepth > 0) {
+            --m_sizeMoveDepth;
+        } else {
+            m_sizeMoveDepth = 0;
+        }
+        UpdateModalRenderTimer();
+        return 0;
+
+    case WM_TIMER:
+        if (wParam == kModalRenderTimerId) {
+            RenderModalFrame();
+            return 0;
+        }
+        break;
+
     default:
         break;
     }
@@ -621,6 +680,11 @@ void App::OnPaint() {
 
 void App::OnDestroy() {
     m_running = false;
+    // モーダルループ用の描画タイマーを止めてから後片付けする
+    // （止め忘れると破棄済みのウィンドウへ WM_TIMER が届きうる）。
+    m_menuLoopDepth = 0;
+    m_sizeMoveDepth = 0;
+    UpdateModalRenderTimer();
     ResetDrag();
     CloseSourcePropertiesWindow();
     CloseSourceVolumeWindow();
@@ -651,6 +715,14 @@ int App::Run() {
 }
 
 void App::Render() {
+    // フレームの途中でメッセージが配送されて Render() が入れ子で呼ばれることがある
+    // （WM_TIMER・WM_PAINT・WM_SIZE など）。BeginFrame / EndFrame が入れ子になると
+    // 描画が壊れるので、内側の呼び出しは何もしない。
+    if (m_rendering) {
+        return;
+    }
+    RenderGuard renderGuard(m_rendering);
+
     if (!m_renderer.IsValid()) {
         return;
     }
@@ -782,6 +854,51 @@ void App::Render() {
         } else {
             CloseSourcePropertiesWindow();
         }
+    }
+}
+
+// モーダルループ中にタイマーから呼ばれる 1 フレーム。
+// 移動中は WM_SIZE が来ないので、ここでもクライアントサイズに合わせておく
+// （変わっていなければ Renderer::Resize は何もしない）。
+void App::RenderModalFrame() {
+    if (m_rendering || !m_running) {
+        return;
+    }
+
+    RECT client{};
+    if (GetClientRect(m_hwnd, &client)) {
+        const int width = client.right - client.left;
+        const int height = client.bottom - client.top;
+        if (width > 8 && height > 8) {
+            m_renderer.Resize(static_cast<UINT>(width), static_cast<UINT>(height));
+        }
+    }
+
+    Render();
+}
+
+// メニュー操作中・移動／リサイズ中のどちらかであれば描画用タイマーを動かし、
+// どちらでもなくなったら止める（MENU と SIZEMOVE は同時に起きることがあるので、
+// 深さで両方を管理する）。
+void App::UpdateModalRenderTimer() {
+    const bool modal = (m_menuLoopDepth > 0) || (m_sizeMoveDepth > 0);
+
+    if (modal) {
+        if (!m_modalRenderTimer && m_hwnd != nullptr) {
+            // SetTimer は失敗すると 0 を返す。成功したときだけフラグを立てる
+            // （WM_DESTROY で KillTimer を呼びすぎないように）。
+            if (SetTimer(m_hwnd, kModalRenderTimerId, kModalRenderIntervalMs, nullptr) != 0) {
+                m_modalRenderTimer = true;
+            }
+        }
+        return;
+    }
+
+    if (m_modalRenderTimer) {
+        if (m_hwnd != nullptr) {
+            KillTimer(m_hwnd, kModalRenderTimerId);
+        }
+        m_modalRenderTimer = false;
     }
 }
 

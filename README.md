@@ -295,6 +295,14 @@ third_party/imgui/      Dear ImGui v1.93.1（ソース取り込み。右クリ�
   プールを作ったのと同じ描画スレッド（`AcquireLatest` の末尾）で実行します。失敗したときは
   バックオフしながら再試行し、その間も届いたフレームの `ContentSize` ぶんだけをコピーして表示を続けます
   （映像が消えてプレースホルダーのまま固まらない）。
+- **メニュー操作中・ウィンドウの移動 / サイズ変更中の描画**: メニューバーを開いている間やウィンドウをドラッグしている間は、
+  `DispatchMessageW` の内側のモーダルループに入って `Run()` のメインループが止まるため、そのままだと映像が固まります。
+  `WM_ENTERMENULOOP` / `WM_ENTERSIZEMOVE` で 16ms の `SetTimer`（ID 1）を始め、`WM_TIMER` で 1 フレーム分の
+  `Render()` を回します（移動中は `WM_SIZE` が来ないので、タイマー側でもクライアントサイズに合わせて
+  `Renderer::Resize` を呼びます。変わっていなければ何もしません）。`WM_EXITMENULOOP` / `WM_EXITSIZEMOVE` で
+  両方のモーダル状態が解除されたら `KillTimer` します（ENTER / EXIT は入れ子になることがあるので深さで数えます）。
+  `Render()` はフレームの途中で `WM_SIZE` / `WM_PAINT` / `WM_TIMER` から呼ばれることがあるため、
+  `m_rendering` で再入を防いでいます（`BeginFrame` / `EndFrame` を入れ子にしない）。
 - **トリミング**: ソースは正規化クロップ矩形 `cropLeft, cropTop, cropRight, cropBottom`（初期値 0, 0, 1, 1）を持ち、
   描画時に頂点シェーダーの `g_uvRect` でテクスチャの UV を `lerp()` して切り出します（テクスチャのコピーや
   シェーダーの分岐は不要）。枠に収めるときのアスペクト比は

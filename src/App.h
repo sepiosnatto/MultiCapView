@@ -104,6 +104,11 @@ private:
     void OnDestroy();
 
     void Render();
+    // モーダルループ（Win32 メニュー操作中・ウィンドウの移動／リサイズ中）でも
+    // 映像を止めないために、タイマーから 1 フレーム分だけ進める。
+    void RenderModalFrame();
+    // モーダルループの入れ子の深さを見て、描画用タイマーの開始／停止を切り替える。
+    void UpdateModalRenderTimer();
     void PruneClosedSources();
 
     void AddSource();
@@ -282,6 +287,16 @@ private:
     int m_selectedIndex = -1;
     bool m_running = true;
     bool m_trackingMouseLeave = false;
+
+    // モーダルループ（Win32 メニュー操作中・ウィンドウの移動／リサイズ中）は
+    // メインループの Render() が回らないので、WM_TIMER で描画を続ける。
+    // ENTER / EXIT は入れ子になることがあるので、深さを数えて管理する。
+    UINT m_menuLoopDepth = 0;  // WM_ENTERMENULOOP の入れ子の深さ
+    UINT m_sizeMoveDepth = 0;  // WM_ENTERSIZEMOVE の入れ子の深さ
+    bool m_modalRenderTimer = false; // 描画用タイマーが動いているか
+    // Render() の再入防止（フレームの途中で WM_SIZE / WM_PAINT / WM_TIMER から
+    // 呼ばれることがある。BeginFrame / EndFrame が入れ子にならないようにする）。
+    bool m_rendering = false;
 
     // メニューバーの「表示 → スケーリング品質」（チェックマークの更新に使う）
     HMENU m_scaleMenu = nullptr;
