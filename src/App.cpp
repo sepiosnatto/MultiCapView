@@ -500,19 +500,28 @@ bool App::OnCreate() {
 
 LRESULT App::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     // ImGui へは常に入力を渡す（公式の組み込み方と同じ）。
-    // 「UI が出ている間だけ」にすると、パネルを閉じた直後のキー離し（WM_KEYUP）が
-    // ImGui に届かず、キーが押されたままの状態で残ってしまう（次に開いたときに
-    // Esc や Enter が誤作動する）。戻り値で握りつぶすのは UI 表示中だけにする。
+    // ImGui のフレーム（NewFrame）は Render() で毎フレーム回しているので、
+    // ここで渡した入力はその場で消化される（UI が閉じている間もキューに溜まらない）。
+    bool imguiWantsMouse = false;
+    bool imguiWantsKeyboard = false;
+    if (m_imguiReady) {
+        ImGui_ImplWin32_WndProcHandler(hwnd, message, wParam, lParam);
+        const ImGuiIO& io = ImGui::GetIO();
+        imguiWantsMouse = io.WantCaptureMouse;
+        imguiWantsKeyboard = io.WantCaptureKeyboard;
+    }
+
+    // UI（右クリックメニュー・音量パネル・ソースプロパティ）が開いているか。
     const bool uiActive = m_contextMenuRequested || m_contextMenuOpen ||
         m_volumeWindow.requested || m_volumeWindow.open ||
         m_sourceProperties.requested || m_sourceProperties.open;
-    if (m_imguiReady) {
-        const LRESULT imguiResult =
-            ImGui_ImplWin32_WndProcHandler(hwnd, message, wParam, lParam);
-        if (uiActive && imguiResult) {
-            return true;
-        }
-    }
+
+    // マウスのボタン操作を ImGui 側だけに渡すか（キャンバスには流さないか）。
+    // ImGui のパネルやメニューの上では ImGui のもの。メニューを開いている間も、
+    // 外側のクリックは「メニューを閉じる」ためだけに使う。
+    // 毎フレーム NewFrame を回しているので WantCaptureMouse は古いまま残らず、
+    // パネルが開いていてもキャンバス側（マウスがパネルの上に無いとき）は普通に操作できる。
+    const bool mouseGoesToUi = imguiWantsMouse || m_contextMenuRequested || m_contextMenuOpen;
 
     switch (message) {
     case WM_CREATE:
@@ -534,6 +543,11 @@ LRESULT App::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
 
     case WM_KEYDOWN:
+        // ImGui のメニューやパネルが開いている間は、キー（矢印・Enter・Esc）は ImGui 側のもの。
+        // 裏で Delete や Ctrl+↑ が効いてしまわないようにする。
+        if (uiActive || imguiWantsKeyboard) {
+            return 0;
+        }
         OnKeyDown(wParam);
         return 0;
 
@@ -548,6 +562,9 @@ LRESULT App::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
 
     case WM_LBUTTONDOWN: {
+        if (mouseGoesToUi) {
+            return 0;
+        }
         POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         OnLeftButtonDown(point);
         return 0;
@@ -555,11 +572,25 @@ LRESULT App::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
 
     case WM_LBUTTONUP: {
         POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        // キャンバスのドラッグ中は、ImGui がマウスを持っていても必ずここで終わらせる。
+        // 離し損ねると、次からソースを掴めなくなる（ドラッグが残ったままになる）。
+        if (mouseGoesToUi && m_dragIndex < 0) {
+            return 0;
+        }
         OnLeftButtonUp(point);
         return 0;
     }
 
+    case WM_RBUTTONDOWN:
+        if (mouseGoesToUi) {
+            return 0;
+        }
+        break;
+
     case WM_RBUTTONUP: {
+        if (mouseGoesToUi) {
+            return 0;
+        }
         POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         OnRightButtonUp(point);
         return 0;
@@ -567,6 +598,13 @@ LRESULT App::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
 
     case WM_SETCURSOR:
         if (LOWORD(lParam) == HTCLIENT) {
+            // ImGui のパネルやメニューの上では、カーソルは ImGui に任せる
+            // （テキスト入力の I ビームやスライダーの左右カーソルをキャンバス側で上書きしない）。
+            // ImGui の WndProcHandler が同じメッセージでカーソルを当てているので、
+            // ここで何もしなければそのまま ImGui のカーソルが残る。
+            if (mouseGoesToUi) {
+                return TRUE;
+            }
             POINT point{};
             if (GetCursorPos(&point)) {
                 ScreenToClient(hwnd, &point);
@@ -815,11 +853,13 @@ void App::Render() {
         }
     }
 
-    // ImGui の右クリックメニューとパネル類（要求がある／開いている間だけフレームを回す。
-    // 映像の合成が終わった後に、同じバックバッファへ描いて同じ Present で出す）。
-    if (m_imguiReady && (m_contextMenuRequested || m_contextMenuOpen ||
-            m_volumeWindow.requested || m_volumeWindow.open ||
-            m_sourceProperties.requested || m_sourceProperties.open)) {
+    // ImGui の右クリックメニューとパネル類。映像の合成が終わった後に、
+    // 同じバックバッファへ描いて同じ Present で出す。
+    // UI を開いていない間も毎フレーム必ず回す：WndProc は常に入力を ImGui へ渡しているので、
+    // ここで NewFrame を回さないと入力がキューに溜まり、開いた瞬間に過去のクリックで
+    // 即閉じたり、io.WantCaptureMouse が古いまま残ってキャンバスの操作（ドラッグ・右クリック）
+    // を奪ってしまう。何も開いていないときは描画頂点が空なので負荷はほぼゼロ。
+    if (m_imguiReady) {
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
@@ -1291,6 +1331,15 @@ void App::ShutdownImGui() {
     m_imguiReady = false;
 }
 
+// ImGui がマウスを持っているか（ポップアップ・パネルの上、またはそのドラッグ中）。
+// ImGui のフレームは毎フレーム回しているので、値は最新（直前のフレーム時点）になる。
+bool App::IsImGuiCapturingMouse() const {
+    if (!m_imguiReady) {
+        return false;
+    }
+    return ImGui::GetIO().WantCaptureMouse;
+}
+
 void App::QueueContextMenuCommand(int index, UINT commandId) {
     m_pendingCommandIndex = index;
     m_pendingCommandId = commandId;
@@ -1502,9 +1551,19 @@ void App::OnKeyDown(WPARAM key) {
 }
 
 void App::OnMouseMove(POINT const& point) {
+    // ドラッグ中に左ボタンの離し損ねを受けたら、ここで必ず終わらせる。
+    // （ImGui にイベントを持っていかれたり、キャプチャが外れたりしても、
+    //   「ソースを掴めないまま」の状態を残さない）
+    if (m_dragIndex >= 0 && (GetKeyState(VK_LBUTTON) & 0x8000) == 0) {
+        ResetDrag();
+        if (GetCapture() == m_hwnd) {
+            ReleaseCapture();
+        }
+    }
+
     // ImGui のポップアップやパネルの上では、ホバーやカーソル形状をキャンバス側で変えない。
-    if ((m_contextMenuOpen || m_volumeWindow.open || m_sourceProperties.open) &&
-        ImGui::GetIO().WantCaptureMouse) {
+    // ただしキャンバスのドラッグ中は、ImGui の上を通っても操作を途中で奪わない。
+    if (m_dragIndex < 0 && IsImGuiCapturingMouse()) {
         return;
     }
 
@@ -1536,8 +1595,7 @@ void App::OnMouseLeave() {
 
 void App::OnLeftButtonDown(POINT const& point) {
     // ImGui のポップアップやパネルの上のクリックは、キャンバスの操作にしない。
-    if ((m_contextMenuOpen || m_volumeWindow.open || m_sourceProperties.open) &&
-        ImGui::GetIO().WantCaptureMouse) {
+    if (IsImGuiCapturingMouse()) {
         return;
     }
 
@@ -1599,8 +1657,7 @@ void App::OnLeftButtonUp(POINT const&) {
 
 void App::OnRightButtonUp(POINT const& point) {
     // ImGui のポップアップやパネルの上の右クリックでは、別のメニューを開かない。
-    if ((m_contextMenuOpen || m_volumeWindow.open || m_sourceProperties.open) &&
-        ImGui::GetIO().WantCaptureMouse) {
+    if (IsImGuiCapturingMouse()) {
         return;
     }
 

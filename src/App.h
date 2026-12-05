@@ -234,9 +234,11 @@ private:
     void MoveSourceUp(int index);   // 手前へ 1 つ
     void MoveSourceDown(int index); // 奥へ 1 つ
 
-    // ImGui（右クリックメニューと音量パネルの表示。開いている間だけフレームを回す）
+    // ImGui（右クリックメニュー・音量パネル・ソースプロパティ。入力を消化するため毎フレーム回す）
     bool InitImGui();
     void ShutdownImGui();
+    // ImGui のポップアップやパネルがマウスを持っているか（true ならキャンバスを操作しない）
+    bool IsImGuiCapturingMouse() const;
     void BuildContextMenuPopup();
     float EffectiveAspect(SourceItem const& item) const;
 
@@ -312,7 +314,8 @@ private:
     // ソースプロパティのパネル（開いていなければ open が false）
     SourcePropertiesWindow m_sourceProperties;
 
-    // ImGui の右クリックメニュー・音量パネル・ソースプロパティ（要求があった／開いている間だけ ImGui フレームを回す）
+    // ImGui の右クリックメニュー・音量パネル・ソースプロパティ。
+    // 入力を溜めずに消化するため、UI を開いていない間も毎フレームフレームを回す。
     bool m_imguiReady = false;
     float m_imguiScale = 1.0f; // 起動時 DPI から決めた ImGui の拡大率（パネルの大きさ・位置に使う）
     bool m_contextMenuRequested = false;
