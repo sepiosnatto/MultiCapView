@@ -775,6 +775,20 @@ void App::Render() {
     if (presentResult == DXGI_STATUS_OCCLUDED) {
         Sleep(40);
     }
+
+    // ImGui メニューで選ばれたコマンドは、フレームが完全に終わってから実行する。
+    // ハンドラの一部（キャンバスに合わせる等）は Render() を直接呼ぶので、
+    // ImGui フレームの内側で実行すると Render() が再入してしまう。
+    if (m_pendingCommandValid) {
+        const int index = m_pendingCommandIndex;
+        const UINT command = m_pendingCommandId;
+        m_pendingCommandValid = false;
+        if (index >= 0) {
+            HandleSourceCommand(index, command);
+        } else {
+            OnCommand(command);
+        }
+    }
 }
 
 void App::PruneClosedSources() {
@@ -1153,6 +1167,12 @@ void App::ShutdownImGui() {
     m_imguiReady = false;
 }
 
+void App::QueueContextMenuCommand(int index, UINT commandId) {
+    m_pendingCommandIndex = index;
+    m_pendingCommandId = commandId;
+    m_pendingCommandValid = true;
+}
+
 // 右クリックメニューを ImGui のポップアップで出す。
 // OnRightButtonUp が覚えた要求を、描画フレームの中で開く（同期的には出さない）。
 void App::BuildContextMenuPopup() {
@@ -1176,7 +1196,7 @@ void App::BuildContextMenuPopup() {
         // 何もないところの右クリックは「ソース追加...」だけ
         // （スケーリング品質などはメニューバーに集約）。
         if (ImGui::MenuItem("ソース追加...")) {
-            OnCommand(kCommandAddSourceDialog);
+            QueueContextMenuCommand(-1, kCommandAddSourceDialog);
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
@@ -1199,45 +1219,45 @@ void App::BuildContextMenuPopup() {
     const bool isBack = index <= 0;
 
     if (ImGui::MenuItem("ソースプロパティ...")) {
-        HandleSourceCommand(index, kCommandSourceProperties);
+        QueueContextMenuCommand(index, kCommandSourceProperties);
         ImGui::CloseCurrentPopup();
     }
     if (ImGui::MenuItem("ボリューム...")) {
-        HandleSourceCommand(index, kCommandSourceVolume);
+        QueueContextMenuCommand(index, kCommandSourceVolume);
         ImGui::CloseCurrentPopup();
     }
     ImGui::Separator();
     if (ImGui::BeginMenu("順序")) {
         if (ImGui::MenuItem("最前面へ", nullptr, false, !isFront)) {
-            HandleSourceCommand(index, kCommandSourceFront);
+            QueueContextMenuCommand(index, kCommandSourceFront);
             ImGui::CloseCurrentPopup();
         }
         if (ImGui::MenuItem("一つ上へ", "Ctrl+↑", false, !isFront)) {
-            HandleSourceCommand(index, kCommandSourceUp);
+            QueueContextMenuCommand(index, kCommandSourceUp);
             ImGui::CloseCurrentPopup();
         }
         if (ImGui::MenuItem("一つ下へ", "Ctrl+↓", false, !isBack)) {
-            HandleSourceCommand(index, kCommandSourceDown);
+            QueueContextMenuCommand(index, kCommandSourceDown);
             ImGui::CloseCurrentPopup();
         }
         if (ImGui::MenuItem("最背面へ", nullptr, false, !isBack)) {
-            HandleSourceCommand(index, kCommandSourceBack);
+            QueueContextMenuCommand(index, kCommandSourceBack);
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndMenu();
     }
     ImGui::Separator();
     if (ImGui::MenuItem("キャンバスに合わせる", nullptr, canvasFit)) {
-        HandleSourceCommand(index, kCommandFitCanvas);
+        QueueContextMenuCommand(index, kCommandFitCanvas);
         ImGui::CloseCurrentPopup();
     }
     if (ImGui::MenuItem("トリミングをリセット", nullptr, false, hasCrop)) {
-        HandleSourceCommand(index, kCommandResetCrop);
+        QueueContextMenuCommand(index, kCommandResetCrop);
         ImGui::CloseCurrentPopup();
     }
     ImGui::Separator();
     if (ImGui::MenuItem("このソースを削除", "Del")) {
-        HandleSourceCommand(index, kCommandRemoveSource);
+        QueueContextMenuCommand(index, kCommandRemoveSource);
         ImGui::CloseCurrentPopup();
     }
 

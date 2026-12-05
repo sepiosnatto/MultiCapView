@@ -305,6 +305,12 @@ private:
     int m_contextMenuIndex = -1;   // 対象ソース（-1 はキャンバスのメニュー）
     int m_contextMenuCount = 0;    // 要求時点のソース数（開いている間に構成が変わったら閉じる）
     POINT m_contextMenuPoint{};    // 開く位置（クライアント座標）
+    // メニューで選ばれたコマンドは ImGui フレームの中では実行せず、Render() の最後で実行する
+    // （ハンドラの一部が Render() を直接呼ぶため、フレームの内側で実行すると再入になる）。
+    bool m_pendingCommandValid = false;
+    int m_pendingCommandIndex = -1; // -1 はキャンバス側（OnCommand）、それ以外は HandleSourceCommand
+    UINT m_pendingCommandId = 0;
+    void QueueContextMenuCommand(int index, UINT commandId);
 
     // ウィンドウの全画面表示の状態（戻すための元の配置・スタイル・メニュー）
     bool m_fullscreen = false;
