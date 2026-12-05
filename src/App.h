@@ -143,25 +143,23 @@ private:
     };
 
     struct SourcePropertiesWindow {
-        HWND hwnd = nullptr;
-        HWND windowRadio = nullptr;
-        HWND deviceRadio = nullptr;
-        HWND kindLabel = nullptr;
-        HWND targetLabel = nullptr;
-        HWND targetCombo = nullptr;
-        HWND audioLabel = nullptr;
-        HWND audioCombo = nullptr;
-        HWND audioCheck = nullptr;
-        HWND hintLabel = nullptr;
-        HWND okButton = nullptr;
-        HWND cancelButton = nullptr;
+        bool open = false;      // パネル表示中
+        bool requested = false; // 次の描画フレームで開く要求
 
         // 編集しているソース（m_sources の添え字）。-1 なら新規追加。
         int sourceIndex = -1;
 
         bool windowMode = true;           // 「種別」ラジオの状態
         bool audioChosenManually = false; // 音声デバイスをユーザーが選んだか（自動ペアリングを止める）
-        bool populating = false;          // 一覧の入れ替え中（通知で処理しない）
+        int targetIndex = -1;             // 対象の選択行（windows / devices への添え字）
+        int audioIndex = 0;               // 音声の選択行（0 = なし／固定表示、1〜 = audioDevices の添え字 + 1）
+        bool audioEnabled = false;        // 「音声を出力する」チェック
+
+        std::string title;    // パネルのタイトル（UTF-8、「##SourceProperties」を含む）
+        std::string hintText; // ヒント文（UTF-8）
+        // コンボの表示文字列（UTF-8）。同名の項目でも ID が衝突しないよう末尾に ##t<番号> / ##a<番号> を付ける。
+        std::vector<std::string> targetLabels;
+        std::vector<std::string> audioLabels;
 
         std::vector<WindowEntry> windows;
         std::vector<VideoDeviceEntry> devices;
@@ -171,7 +169,6 @@ private:
     // index < 0 なら新規追加の画面を開く。
     void ShowSourceProperties(int index);
     void CloseSourcePropertiesWindow();
-    void LayoutSourcePropertiesWindow(int clientWidth, int clientHeight);
     void PopulateSourcePropertiesTargets();
     void PopulateSourcePropertiesAudio();
     void UpdateSourcePropertiesState();
@@ -182,8 +179,7 @@ private:
     // 設定を適用する（index < 0 なら新しく追加）。失敗したら false。
     bool ApplySourceSettings(int index, SourceSettings const& settings);
     void ApplySourcePropertiesAndClose();
-    static LRESULT CALLBACK StaticSourcePropertiesWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
-    LRESULT SourcePropertiesWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
+    void BuildSourcePropertiesPanel();
 
     // 「キャンバスに合わせる」（MCV のクライアント領域いっぱいにアスペクト比を保って広げる）
     void ToggleSourceCanvasFit(int index);
@@ -294,10 +290,10 @@ private:
     // ソースの音量パネル（開いていなければ open が false）
     VolumeWindow m_volumeWindow;
 
-    // ソースプロパティの窓（開いていなければ hwnd が nullptr）
+    // ソースプロパティのパネル（開いていなければ open が false）
     SourcePropertiesWindow m_sourceProperties;
 
-    // ImGui の右クリックメニューと音量パネル（要求があった／開いている間だけ ImGui フレームを回す）
+    // ImGui の右クリックメニュー・音量パネル・ソースプロパティ（要求があった／開いている間だけ ImGui フレームを回す）
     bool m_imguiReady = false;
     float m_imguiScale = 1.0f; // 起動時 DPI から決めた ImGui の拡大率（パネルの大きさ・位置に使う）
     bool m_contextMenuRequested = false;
@@ -311,6 +307,9 @@ private:
     int m_pendingCommandIndex = -1; // -1 はキャンバス側（OnCommand）、それ以外は HandleSourceCommand
     UINT m_pendingCommandId = 0;
     void QueueContextMenuCommand(int index, UINT commandId);
+    // ソースプロパティの OK（1）／キャンセル（2）も、ImGui フレームの中では実行せず
+    // Render() の最後で実行する（ApplySourceSettings が Render() を直接呼ぶため）。
+    int m_propertiesAction = 0;
 
     // ウィンドウの全画面表示の状態（戻すための元の配置・スタイル・メニュー）
     bool m_fullscreen = false;

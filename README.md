@@ -318,10 +318,9 @@ third_party/imgui/      Dear ImGui v1.93.1（ソース取り込み。右クリ�
   右クリックメニューの `ボリューム...` は、キャンバス内の Dear ImGui パネル（スライダーと `閉じる` ボタン）で、
   スライダーが変わるたび（ドラッグの途中も含む）に `App::SourceItem::audioVolume` と `AudioMixer` を更新し、
   パネルを閉じても値は `audioVolume` に残るので、音声の ON / OFF や音声デバイスの選び直しをしても同じ音量で鳴ります。
-- **ソースプロパティ（`SourcePropertiesWindow`）**: `WS_POPUP | WS_CAPTION | WS_SYSMENU`（`WS_EX_TOOLWINDOW`）の
-  自前ウィンドウに、ラジオ（種別）・コンボボックス（取り込み対象 / 音声入力デバイス）・チェックボックスを置き、
-  `WM_SIZE` で DPI に合わせてレイアウトします。開いている間はメインウィンドウを `EnableWindow(FALSE)` にして、
-  `Run()` のメッセージループで `IsDialogMessageW` を通すことで `Tab` / `Enter` / `Esc` をダイアログと同じように扱います。
+- **ソースプロパティ（`SourcePropertiesWindow`）**: キャンバス内の Dear ImGui パネルに、ラジオ（種別）・
+  コンボ（取り込み対象 / 音声入力デバイス）・チェックボックスを置きます。開いている間は入力のゲートで
+  裏のキャンバス操作を止め、`Tab` / `Enter` / `Esc` は ImGui 側でダイアログと同じように扱います。
   適用時は「取り込み元が変わったか」を `TargetWindow()` / `DevicePath()` で比べ、変わっていなければ
   キャプチャを開き直さず音声の設定だけを反映します（映像が一瞬止まらない）。変わったときは新しいキャプチャを
   先に開いてから差し替え、失敗したときは元のソースをそのまま残します。

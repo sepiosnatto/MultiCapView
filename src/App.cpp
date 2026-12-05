@@ -21,7 +21,6 @@ namespace mcv {
 namespace {
 
 constexpr wchar_t kWindowClassName[] = L"MultiCapViewMainWindow";
-constexpr wchar_t kSourcePropertiesClassName[] = L"MultiCapViewSourcePropertiesWindow";
 constexpr UINT kCommandAddSource = 1001;          // メニュー「ウィンドウを追加...」
 constexpr UINT kCommandClearSources = 1002;
 constexpr UINT kCommandExit = 1003;
@@ -41,11 +40,6 @@ constexpr UINT kCommandSourceBack = 1111;   // 「順序 → 最背面へ」
 // 表示メニュー
 constexpr UINT kCommandWindowFullscreen = 1301;
 // ソースプロパティの窓の中のコントロール（OK / キャンセルは IDOK / IDCANCEL を使う）
-constexpr int kSourceWindowRadioId = 1500;
-constexpr int kSourceDeviceRadioId = 1501;
-constexpr int kSourceTargetComboId = 1502;
-constexpr int kSourceAudioComboId = 1503;
-constexpr int kSourceAudioCheckId = 1504;
 // スケーリングの補間モード（5 種類・連番で CheckMenuRadioItem に使う）
 constexpr UINT kCommandScaleNearest = 1201;
 constexpr UINT kCommandScaleBilinear = 1202;
@@ -143,6 +137,22 @@ std::wstring TruncateMenuText(std::wstring const& text, size_t maxLength) {
         return text;
     }
     return text.substr(0, maxLength - 1) + L"…";
+}
+
+// ImGui の表示用に UTF-8 へ変換する。
+std::string WideToUtf8(std::wstring const& text) {
+    if (text.empty()) {
+        return {};
+    }
+    const int length = WideCharToMultiByte(
+        CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+    if (length <= 0) {
+        return {};
+    }
+    std::string result(static_cast<size_t>(length), '\0');
+    WideCharToMultiByte(
+        CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), result.data(), length, nullptr, nullptr);
+    return result;
 }
 
 // ソースの矩形（正規化座標）はキャンバスの外にはみ出してよいが、
@@ -320,22 +330,6 @@ bool App::Initialize(HINSTANCE instance, int showCommand) {
         return false;
     }
 
-    // ソースプロパティ（ソース追加 / プロパティ）の窓
-    WNDCLASSEXW propertiesClass{};
-    propertiesClass.cbSize = sizeof(propertiesClass);
-    propertiesClass.style = CS_HREDRAW | CS_VREDRAW;
-    propertiesClass.lpfnWndProc = &App::StaticSourcePropertiesWndProc;
-    propertiesClass.hInstance = instance;
-    propertiesClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    propertiesClass.hbrBackground = GetSysColorBrush(COLOR_BTNFACE);
-    propertiesClass.lpszClassName = kSourcePropertiesClassName;
-    propertiesClass.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-    propertiesClass.hIconSm = LoadIconW(nullptr, IDI_APPLICATION);
-
-    if (!RegisterClassExW(&propertiesClass) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
-        return false;
-    }
-
     return CreateMainWindow(instance, showCommand);
 }
 
@@ -484,9 +478,10 @@ bool App::OnCreate() {
 }
 
 LRESULT App::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
-    // ImGui のポップアップや音量パネルが出ている間は、先に ImGui へ入力を渡す。
+    // ImGui のポップアップやパネルが出ている間は、先に ImGui へ入力を渡す。
     if (m_imguiReady && (m_contextMenuRequested || m_contextMenuOpen ||
-            m_volumeWindow.requested || m_volumeWindow.open) &&
+            m_volumeWindow.requested || m_volumeWindow.open ||
+            m_sourceProperties.requested || m_sourceProperties.open) &&
         ImGui_ImplWin32_WndProcHandler(hwnd, message, wParam, lParam)) {
         return true;
     }
@@ -637,10 +632,6 @@ int App::Run() {
                 m_running = false;
                 return static_cast<int>(message.wParam);
             }
-            // ソースプロパティの窓を開いている間は、Tab / Enter / Esc をダイアログと同じように扱う。
-            if (m_sourceProperties.hwnd != nullptr && IsDialogMessageW(m_sourceProperties.hwnd, &message)) {
-                continue;
-            }
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
@@ -740,15 +731,17 @@ void App::Render() {
         }
     }
 
-    // ImGui の右クリックメニューと音量パネル（要求がある／開いている間だけフレームを回す。
+    // ImGui の右クリックメニューとパネル類（要求がある／開いている間だけフレームを回す。
     // 映像の合成が終わった後に、同じバックバッファへ描いて同じ Present で出す）。
     if (m_imguiReady && (m_contextMenuRequested || m_contextMenuOpen ||
-            m_volumeWindow.requested || m_volumeWindow.open)) {
+            m_volumeWindow.requested || m_volumeWindow.open ||
+            m_sourceProperties.requested || m_sourceProperties.open)) {
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
         BuildContextMenuPopup();
         BuildVolumePanel();
+        BuildSourcePropertiesPanel();
         ImGui::Render();
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
     }
@@ -769,6 +762,18 @@ void App::Render() {
             HandleSourceCommand(index, command);
         } else {
             OnCommand(command);
+        }
+    }
+
+    // ソースプロパティの OK / キャンセルも、フレームが完全に終わってから実行する
+    // （ApplySourceSettings が Render() を直接呼ぶため）。
+    if (m_propertiesAction != 0) {
+        const int action = m_propertiesAction;
+        m_propertiesAction = 0;
+        if (action == 1) {
+            ApplySourcePropertiesAndClose();
+        } else {
+            CloseSourcePropertiesWindow();
         }
     }
 }
@@ -1303,9 +1308,9 @@ void App::OnCommand(UINT commandId) {
 }
 
 void App::OnKeyDown(WPARAM key) {
-    // ImGui のメニューや音量パネルが開いている間は、キー（矢印・Enter・Esc）は ImGui 側のもの。
+    // ImGui のメニューやパネルが開いている間は、キー（矢印・Enter・Esc）は ImGui 側のもの。
     // 裏で Delete や Ctrl+↑ が効いてしまわないようにする。
-    if (m_contextMenuOpen || m_volumeWindow.open) {
+    if (m_contextMenuOpen || m_volumeWindow.open || m_sourceProperties.open) {
         return;
     }
 
@@ -1361,8 +1366,9 @@ void App::OnKeyDown(WPARAM key) {
 }
 
 void App::OnMouseMove(POINT const& point) {
-    // ImGui のポップアップや音量パネルの上では、ホバーやカーソル形状をキャンバス側で変えない。
-    if ((m_contextMenuOpen || m_volumeWindow.open) && ImGui::GetIO().WantCaptureMouse) {
+    // ImGui のポップアップやパネルの上では、ホバーやカーソル形状をキャンバス側で変えない。
+    if ((m_contextMenuOpen || m_volumeWindow.open || m_sourceProperties.open) &&
+        ImGui::GetIO().WantCaptureMouse) {
         return;
     }
 
@@ -1393,8 +1399,9 @@ void App::OnMouseLeave() {
 }
 
 void App::OnLeftButtonDown(POINT const& point) {
-    // ImGui のポップアップや音量パネルの上のクリックは、キャンバスの操作にしない。
-    if ((m_contextMenuOpen || m_volumeWindow.open) && ImGui::GetIO().WantCaptureMouse) {
+    // ImGui のポップアップやパネルの上のクリックは、キャンバスの操作にしない。
+    if ((m_contextMenuOpen || m_volumeWindow.open || m_sourceProperties.open) &&
+        ImGui::GetIO().WantCaptureMouse) {
         return;
     }
 
@@ -1455,8 +1462,9 @@ void App::OnLeftButtonUp(POINT const&) {
 }
 
 void App::OnRightButtonUp(POINT const& point) {
-    // ImGui のポップアップや音量パネルの上の右クリックでは、別のメニューを開かない。
-    if ((m_contextMenuOpen || m_volumeWindow.open) && ImGui::GetIO().WantCaptureMouse) {
+    // ImGui のポップアップやパネルの上の右クリックでは、別のメニューを開かない。
+    if ((m_contextMenuOpen || m_volumeWindow.open || m_sourceProperties.open) &&
+        ImGui::GetIO().WantCaptureMouse) {
         return;
     }
 
@@ -1795,11 +1803,11 @@ void App::AdjustSelectionAfterRemoval(size_t removedIndex) {
         --m_dragIndex;
     }
 
-    // ソースプロパティで編集中のソースが消えたら、その窓は閉じる（別のソースを編集しないように）。
-    if (m_sourceProperties.hwnd != nullptr && m_sourceProperties.sourceIndex >= 0) {
+    // ソースプロパティで編集中のソースが消えたら、そのパネルは閉じる（別のソースを編集しないように）。
+    if ((m_sourceProperties.open || m_sourceProperties.requested) &&
+        m_sourceProperties.sourceIndex >= 0) {
         if (m_sourceProperties.sourceIndex == removed) {
-            m_sourceProperties.sourceIndex = -1;
-            PostMessageW(m_sourceProperties.hwnd, WM_CLOSE, 0, 0);
+            CloseSourcePropertiesWindow();
         } else if (m_sourceProperties.sourceIndex > removed) {
             --m_sourceProperties.sourceIndex;
         }
@@ -2476,10 +2484,14 @@ void App::BuildVolumePanel() {
 
 // ---------------------------------------------------------------------------
 // ソースプロパティ（「ソース追加...」と右クリックの「ソースプロパティ...」で共通）
+// キャンバス内の ImGui パネルで出す（フェーズ3）。開く要求だけ立てておき、
+// 実際の表示は描画フレームの中（BuildSourcePropertiesPanel）で行う。
+// OK / キャンセルもフレーム内では実行せず、Render の最後で実行する
+// （ApplySourceSettings が Render() を直接呼ぶため）。
 // ---------------------------------------------------------------------------
 
 void App::ShowSourceProperties(int index) {
-    if (m_sourceProperties.hwnd) {
+    if (m_sourceProperties.open || m_sourceProperties.requested) {
         CloseSourcePropertiesWindow();
     }
 
@@ -2506,233 +2518,74 @@ void App::ShowSourceProperties(int index) {
         }
     }
     m_sourceProperties.windowMode = windowMode;
+    m_sourceProperties.audioEnabled = audioEnabled;
+    m_sourceProperties.title = editing
+        ? "ソースプロパティ##SourceProperties"
+        : "ソースを追加##SourceProperties";
 
-    const int dpi = static_cast<int>(GetDpiForWindow(m_hwnd));
-    const float scale = (dpi > 0 ? static_cast<float>(dpi) : 96.0f) / 96.0f;
-    const int clientWidth = static_cast<int>(540.0f * scale);
-    const int clientHeight = static_cast<int>(330.0f * scale);
-
-    const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
-    const DWORD exStyle = WS_EX_TOOLWINDOW;
-
-    RECT rect{ 0, 0, clientWidth, clientHeight };
-    if (dpi > 0) {
-        AdjustWindowRectExForDpi(&rect, style, FALSE, exStyle, static_cast<UINT>(dpi));
-    } else {
-        AdjustWindowRectEx(&rect, style, FALSE, exStyle);
-    }
-
-    // メインウィンドウの真ん中に出す（画面の外にはみ出さないように作業領域内に収める）。
-    RECT mainRect{};
-    GetWindowRect(m_hwnd, &mainRect);
-    const int width = rect.right - rect.left;
-    const int height = rect.bottom - rect.top;
-    int x = mainRect.left + ((mainRect.right - mainRect.left) - width) / 2;
-    int y = mainRect.top + ((mainRect.bottom - mainRect.top) - height) / 2;
-
-    MONITORINFO monitor{};
-    monitor.cbSize = sizeof(monitor);
-    if (GetMonitorInfoW(MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) {
-        const int workLeft = static_cast<int>(monitor.rcWork.left);
-        const int workTop = static_cast<int>(monitor.rcWork.top);
-        const int workRight = static_cast<int>(monitor.rcWork.right);
-        const int workBottom = static_cast<int>(monitor.rcWork.bottom);
-        x = std::clamp(x, workLeft, (std::max)(workLeft, workRight - width));
-        y = std::clamp(y, workTop, (std::max)(workTop, workBottom - height));
-    }
-
-    const HWND hwnd = CreateWindowExW(
-        exStyle,
-        kSourcePropertiesClassName,
-        editing ? L"ソースプロパティ" : L"ソースを追加",
-        style,
-        x,
-        y,
-        width,
-        height,
-        m_hwnd,
-        nullptr,
-        m_instance,
-        this);
-    if (!hwnd) {
-        m_sourceProperties = SourcePropertiesWindow{};
-        return;
-    }
-
-    // 種別のラジオ・一覧・音声の初期状態
-    CheckRadioButton(
-        hwnd,
-        kSourceWindowRadioId,
-        kSourceDeviceRadioId,
-        windowMode ? kSourceWindowRadioId : kSourceDeviceRadioId);
+    // 種別・一覧・音声の初期状態
     UpdateSourcePropertiesState();
-    if (m_sourceProperties.audioCheck) {
-        SendMessageW(
-            m_sourceProperties.audioCheck,
-            BM_SETCHECK,
-            audioEnabled ? BST_CHECKED : BST_UNCHECKED,
-            0);
-    }
 
-    // メインウィンドウを触れないようにして、ダイアログのように扱う。
-    EnableWindow(m_hwnd, FALSE);
-    ShowWindow(hwnd, SW_SHOW);
-    SetForegroundWindow(hwnd);
-    if (m_sourceProperties.okButton) {
-        SetFocus(m_sourceProperties.okButton);
-    }
+    m_sourceProperties.requested = true;
 }
 
 void App::CloseSourcePropertiesWindow() {
-    if (m_sourceProperties.hwnd) {
-        DestroyWindow(m_sourceProperties.hwnd);
-    }
     m_sourceProperties = SourcePropertiesWindow{};
-}
-
-void App::LayoutSourcePropertiesWindow(int clientWidth, int clientHeight) {
-    if (clientWidth <= 0 || clientHeight <= 0) {
-        return;
-    }
-    SourcePropertiesWindow& state = m_sourceProperties;
-    const float scale = static_cast<float>(clientWidth) / 540.0f;
-    const float dpi = (scale > 0.0f) ? scale : 1.0f;
-    auto px = [dpi](float value) {
-        return static_cast<int>(std::lround(value * dpi));
-    };
-
-    const int margin = px(16.0f);
-    const int contentWidth = (std::max)(px(80.0f), clientWidth - margin * 2);
-    const int labelHeight = px(18.0f);
-    const int radioHeight = px(22.0f);
-    const int comboDropHeight = px(300.0f); // コンボボックスの高さはドロップダウンの長さになる
-    const int buttonHeight = px(28.0f);
-    const int buttonY = clientHeight - px(16.0f) - buttonHeight;
-
-    if (state.kindLabel) {
-        MoveWindow(state.kindLabel, margin, px(12.0f), contentWidth, labelHeight, TRUE);
-    }
-    if (state.windowRadio) {
-        MoveWindow(state.windowRadio, margin, px(32.0f), px(120.0f), radioHeight, TRUE);
-    }
-    if (state.deviceRadio) {
-        MoveWindow(state.deviceRadio, margin + px(126.0f), px(32.0f), px(220.0f), radioHeight, TRUE);
-    }
-    if (state.targetLabel) {
-        MoveWindow(state.targetLabel, margin, px(62.0f), contentWidth, labelHeight, TRUE);
-    }
-    if (state.targetCombo) {
-        MoveWindow(state.targetCombo, margin, px(82.0f), contentWidth, comboDropHeight, TRUE);
-    }
-    if (state.audioCheck) {
-        MoveWindow(state.audioCheck, margin, px(114.0f), contentWidth, radioHeight, TRUE);
-    }
-    if (state.audioLabel) {
-        MoveWindow(state.audioLabel, margin, px(144.0f), contentWidth, labelHeight, TRUE);
-    }
-    if (state.audioCombo) {
-        MoveWindow(state.audioCombo, margin, px(164.0f), contentWidth, comboDropHeight, TRUE);
-    }
-    if (state.hintLabel) {
-        MoveWindow(state.hintLabel, margin, px(200.0f), contentWidth, px(44.0f), TRUE);
-    }
-
-    if (state.cancelButton) {
-        MoveWindow(
-            state.cancelButton,
-            clientWidth - margin - px(216.0f),
-            buttonY,
-            px(100.0f),
-            buttonHeight,
-            TRUE);
-    }
-    if (state.okButton) {
-        MoveWindow(
-            state.okButton,
-            clientWidth - margin - px(108.0f),
-            buttonY,
-            px(108.0f),
-            buttonHeight,
-            TRUE);
-    }
 }
 
 void App::PopulateSourcePropertiesTargets() {
     SourcePropertiesWindow& state = m_sourceProperties;
-    if (!state.hwnd || !state.targetCombo) {
-        return;
-    }
-    state.populating = true;
-    SendMessageW(state.targetCombo, CB_RESETCONTENT, 0, 0);
+    state.targetLabels.clear();
     if (state.windowMode) {
-        for (WindowEntry const& entry : state.windows) {
+        for (size_t i = 0; i < state.windows.size(); ++i) {
+            WindowEntry const& entry = state.windows[i];
             std::wstring label = TruncateMenuText(entry.title, 60);
             if (!entry.processName.empty()) {
                 label += L"  —  ";
                 label += TruncateMenuText(entry.processName, 28);
             }
-            SendMessageW(state.targetCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+            // 同じ表示の項目が並んでも ImGui の ID が衝突しないよう、末尾に見えない ID を付ける。
+            state.targetLabels.push_back(WideToUtf8(label) + "##t" + std::to_string(i));
         }
     } else {
-        for (VideoDeviceEntry const& entry : state.devices) {
-            SendMessageW(
-                state.targetCombo,
-                CB_ADDSTRING,
-                0,
-                reinterpret_cast<LPARAM>(TruncateMenuText(entry.friendlyName, 70).c_str()));
+        for (size_t i = 0; i < state.devices.size(); ++i) {
+            state.targetLabels.push_back(
+                WideToUtf8(TruncateMenuText(state.devices[i].friendlyName, 70)) +
+                "##t" + std::to_string(i));
         }
     }
-    state.populating = false;
 }
 
 void App::PopulateSourcePropertiesAudio() {
     SourcePropertiesWindow& state = m_sourceProperties;
-    if (!state.hwnd || !state.audioCombo) {
-        return;
-    }
-    state.populating = true;
-    SendMessageW(state.audioCombo, CB_RESETCONTENT, 0, 0);
+    state.audioLabels.clear();
     if (state.windowMode) {
-        SendMessageW(
-            state.audioCombo,
-            CB_ADDSTRING,
-            0,
-            reinterpret_cast<LPARAM>(L"（このウィンドウの音声）"));
-        SendMessageW(state.audioCombo, CB_SETCURSEL, 0, 0);
-        EnableWindow(state.audioCombo, FALSE);
+        state.audioLabels.push_back(WideToUtf8(L"（このウィンドウの音声）") + "##a0");
+        state.audioIndex = 0;
+    } else if (state.audioDevices.empty()) {
+        state.audioLabels.push_back(WideToUtf8(L"（録音デバイスが見つかりません）") + "##a0");
+        state.audioIndex = 0;
     } else {
-        if (state.audioDevices.empty()) {
-            SendMessageW(
-                state.audioCombo,
-                CB_ADDSTRING,
-                0,
-                reinterpret_cast<LPARAM>(L"（録音デバイスが見つかりません）"));
-            SendMessageW(state.audioCombo, CB_SETCURSEL, 0, 0);
-        } else {
-            SendMessageW(state.audioCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"なし"));
-            for (AudioInputDeviceEntry const& device : state.audioDevices) {
-                SendMessageW(
-                    state.audioCombo,
-                    CB_ADDSTRING,
-                    0,
-                    reinterpret_cast<LPARAM>(TruncateMenuText(device.friendlyName, 70).c_str()));
-            }
-            SendMessageW(state.audioCombo, CB_SETCURSEL, 0, 0);
+        state.audioLabels.push_back(WideToUtf8(L"なし") + "##a0");
+        for (size_t i = 0; i < state.audioDevices.size(); ++i) {
+            state.audioLabels.push_back(
+                WideToUtf8(TruncateMenuText(state.audioDevices[i].friendlyName, 70)) +
+                "##a" + std::to_string(i + 1));
         }
-        EnableWindow(state.audioCombo, TRUE);
+        state.audioIndex = std::clamp(
+            state.audioIndex, 0, static_cast<int>(state.audioLabels.size()) - 1);
     }
-    state.populating = false;
 }
 
 bool App::SelectSourcePropertiesAudioDevice(std::wstring const& deviceId) {
     SourcePropertiesWindow& state = m_sourceProperties;
-    if (!state.hwnd || !state.audioCombo || deviceId.empty()) {
+    if (deviceId.empty()) {
         return false;
     }
     for (size_t i = 0; i < state.audioDevices.size(); ++i) {
         if (state.audioDevices[i].id == deviceId) {
             // 0 番目は「なし」なので、1 つずらす。
-            SendMessageW(state.audioCombo, CB_SETCURSEL, static_cast<WPARAM>(i) + 1, 0);
+            state.audioIndex = static_cast<int>(i) + 1;
             return true;
         }
     }
@@ -2742,10 +2595,10 @@ bool App::SelectSourcePropertiesAudioDevice(std::wstring const& deviceId) {
 // 選んでいる映像キャプチャデバイスに合う録音デバイス（同じ名前を含むもの）を選ぶ。
 void App::AutoPairSourcePropertiesAudio() {
     SourcePropertiesWindow& state = m_sourceProperties;
-    if (!state.hwnd || state.windowMode || !state.audioCombo) {
+    if (state.windowMode) {
         return;
     }
-    const int targetIndex = static_cast<int>(SendMessageW(state.targetCombo, CB_GETCURSEL, 0, 0));
+    const int targetIndex = state.targetIndex;
     if (targetIndex < 0 || static_cast<size_t>(targetIndex) >= state.devices.size()) {
         return;
     }
@@ -2757,9 +2610,6 @@ void App::AutoPairSourcePropertiesAudio() {
 
 void App::UpdateSourcePropertiesHint() {
     SourcePropertiesWindow& state = m_sourceProperties;
-    if (!state.hwnd || !state.hintLabel) {
-        return;
-    }
 
     std::wstring hint;
     if (state.windowMode) {
@@ -2769,22 +2619,18 @@ void App::UpdateSourcePropertiesHint() {
         hint = L"録音デバイスが見つかりません。音声を出すときは、キャプチャボードを接続してから\n"
                L"この画面を開き直してください（映像だけでも追加できます）。";
     } else {
-        const int audioIndex = static_cast<int>(SendMessageW(state.audioCombo, CB_GETCURSEL, 0, 0));
-        if (audioIndex <= 0) {
+        if (state.audioIndex <= 0) {
             hint = L"音声を出さない場合はこのままです。あとから「ソースプロパティ...」で選び直せます。";
         } else {
             hint = L"キャプチャデバイスに合う録音デバイスを自動で選んでいます。\n"
                    L"別のデバイスや「なし」にも変更できます。";
         }
     }
-    SetWindowTextW(state.hintLabel, hint.c_str());
+    state.hintText = WideToUtf8(hint);
 }
 
 void App::UpdateSourcePropertiesState() {
     SourcePropertiesWindow& state = m_sourceProperties;
-    if (!state.hwnd) {
-        return;
-    }
 
     PopulateSourcePropertiesTargets();
 
@@ -2829,11 +2675,7 @@ void App::UpdateSourcePropertiesState() {
             row = 0;
         }
     }
-    state.populating = true;
-    if (row >= 0) {
-        SendMessageW(state.targetCombo, CB_SETCURSEL, static_cast<WPARAM>(row), 0);
-    }
-    state.populating = false;
+    state.targetIndex = row;
 
     PopulateSourcePropertiesAudio();
     if (!state.windowMode) {
@@ -2855,13 +2697,10 @@ void App::UpdateSourcePropertiesState() {
 bool App::ReadSourceSettings(SourceSettings& settings) const {
     settings = SourceSettings{};
     const SourcePropertiesWindow& state = m_sourceProperties;
-    if (!state.hwnd || !state.targetCombo) {
-        return false;
-    }
 
-    const int targetIndex = static_cast<int>(SendMessageW(state.targetCombo, CB_GETCURSEL, 0, 0));
+    const int targetIndex = state.targetIndex;
     settings.kind = state.windowMode ? SourceKind::Window : SourceKind::CaptureDevice;
-    settings.audioEnabled = state.audioCheck && SendMessageW(state.audioCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    settings.audioEnabled = state.audioEnabled;
 
     if (state.windowMode) {
         if (targetIndex < 0 || static_cast<size_t>(targetIndex) >= state.windows.size()) {
@@ -2878,7 +2717,7 @@ bool App::ReadSourceSettings(SourceSettings& settings) const {
     settings.devicePath = state.devices[static_cast<size_t>(targetIndex)].devicePath;
     settings.deviceName = state.devices[static_cast<size_t>(targetIndex)].friendlyName;
 
-    const int audioIndex = static_cast<int>(SendMessageW(state.audioCombo, CB_GETCURSEL, 0, 0));
+    const int audioIndex = state.audioIndex;
     if (audioIndex >= 1 && state.audioDevices.size() >= static_cast<size_t>(audioIndex)) {
         const AudioInputDeviceEntry& device = state.audioDevices[static_cast<size_t>(audioIndex - 1)];
         settings.audioDeviceId = device.id;
@@ -2891,7 +2730,7 @@ void App::ApplySourcePropertiesAndClose() {
     SourceSettings settings;
     if (!ReadSourceSettings(settings)) {
         MessageBoxW(
-            m_sourceProperties.hwnd,
+            m_hwnd,
             L"取り込み対象を選んでください。\n（一覧が空のときは、ウィンドウやキャプチャデバイスを開いてから、もう一度試してみてください）",
             L"MultiCapView (MCV)",
             MB_OK | MB_ICONINFORMATION);
@@ -3046,218 +2885,156 @@ bool App::ApplySourceSettings(int index, SourceSettings const& settings) {
     return true;
 }
 
-LRESULT CALLBACK App::StaticSourcePropertiesWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
-    App* self = nullptr;
-    if (message == WM_NCCREATE) {
-        auto* createStruct = reinterpret_cast<CREATESTRUCTW*>(lParam);
-        self = static_cast<App*>(createStruct->lpCreateParams);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
-        if (self) {
-            self->m_sourceProperties.hwnd = hwnd;
-        }
-    } else {
-        self = reinterpret_cast<App*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-    }
-    if (!self) {
-        return DefWindowProcW(hwnd, message, wParam, lParam);
-    }
-    return self->SourcePropertiesWndProc(hwnd, message, wParam, lParam);
-}
+// ソースプロパティのパネルを ImGui で出す（Render の ImGui フレームの中で呼ぶ）。
+// OK / キャンセルはここでは実行せず、m_propertiesAction に要求だけ立てて
+// Render の最後で実行する（ApplySourceSettings が Render() を直接呼ぶため）。
+void App::BuildSourcePropertiesPanel() {
+    SourcePropertiesWindow& state = m_sourceProperties;
 
-LRESULT App::SourcePropertiesWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
-    switch (message) {
-    case WM_CREATE: {
-        const int dpi = static_cast<int>(GetDpiForWindow(hwnd));
-        const float scale = (dpi > 0 ? static_cast<float>(dpi) : 96.0f) / 96.0f;
-        auto px = [scale](float value) {
-            return static_cast<int>(std::lround(value * scale));
-        };
-
-        auto createControl = [this, hwnd](wchar_t const* className, wchar_t const* text, DWORD style, int id) {
-            return CreateWindowExW(
-                0,
-                className,
-                text,
-                style,
-                0,
-                0,
-                10,
-                10,
-                hwnd,
-                reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
-                m_instance,
-                nullptr);
-        };
-
-        m_sourceProperties.kindLabel =
-            createControl(L"STATIC", L"種別", WS_CHILD | WS_VISIBLE | SS_LEFT, 0);
-        m_sourceProperties.windowRadio = createControl(
-            L"BUTTON",
-            L"ウィンドウ",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP | BS_AUTORADIOBUTTON,
-            kSourceWindowRadioId);
-        m_sourceProperties.deviceRadio = createControl(
-            L"BUTTON",
-            L"キャプチャデバイス",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON,
-            kSourceDeviceRadioId);
-        m_sourceProperties.targetLabel =
-            createControl(L"STATIC", L"取り込み対象", WS_CHILD | WS_VISIBLE | SS_LEFT, 0);
-        m_sourceProperties.targetCombo = CreateWindowExW(
-            0,
-            L"COMBOBOX",
-            L"",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
-            0,
-            0,
-            10,
-            px(300.0f),
-            hwnd,
-            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kSourceTargetComboId)),
-            m_instance,
-            nullptr);
-        m_sourceProperties.audioLabel =
-            createControl(L"STATIC", L"音声入力デバイス", WS_CHILD | WS_VISIBLE | SS_LEFT, 0);
-        m_sourceProperties.audioCombo = CreateWindowExW(
-            0,
-            L"COMBOBOX",
-            L"",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
-            0,
-            0,
-            10,
-            px(240.0f),
-            hwnd,
-            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kSourceAudioComboId)),
-            m_instance,
-            nullptr);
-        m_sourceProperties.audioCheck = createControl(
-            L"BUTTON",
-            L"音声を出力する",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-            kSourceAudioCheckId);
-        m_sourceProperties.hintLabel =
-            createControl(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT, 0);
-        m_sourceProperties.okButton = createControl(
-            L"BUTTON",
-            m_sourceProperties.sourceIndex >= 0 ? L"OK（適用）" : L"追加",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-            IDOK);
-        m_sourceProperties.cancelButton = createControl(
-            L"BUTTON",
-            L"キャンセル",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-            IDCANCEL);
-
-        HWND const controls[] = {
-            m_sourceProperties.kindLabel,
-            m_sourceProperties.windowRadio,
-            m_sourceProperties.deviceRadio,
-            m_sourceProperties.targetLabel,
-            m_sourceProperties.targetCombo,
-            m_sourceProperties.audioLabel,
-            m_sourceProperties.audioCombo,
-            m_sourceProperties.audioCheck,
-            m_sourceProperties.hintLabel,
-            m_sourceProperties.okButton,
-            m_sourceProperties.cancelButton,
-        };
-        for (HWND control : controls) {
-            if (control) {
-                SendMessageW(
-                    control,
-                    WM_SETFONT,
-                    reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)),
-                    TRUE);
-            }
-        }
-
+    bool justOpened = false;
+    if (state.requested) {
+        state.requested = false;
+        state.open = true;
+        justOpened = true;
+        // メインウィンドウの真ん中に出す。
         RECT client{};
-        GetClientRect(hwnd, &client);
-        LayoutSourcePropertiesWindow(client.right - client.left, client.bottom - client.top);
-        return 0;
+        GetClientRect(m_hwnd, &client);
+        const float panelWidth = 540.0f * m_imguiScale;
+        const float panelHeight = 330.0f * m_imguiScale;
+        const float x = (std::max)(
+            0.0f, (static_cast<float>(client.right - client.left) - panelWidth) * 0.5f);
+        const float y = (std::max)(
+            0.0f, (static_cast<float>(client.bottom - client.top) - panelHeight) * 0.5f);
+        ImGui::SetNextWindowPos(ImVec2(x, y), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(panelWidth, panelHeight), ImGuiCond_Always);
+    }
+    if (!state.open) {
+        return;
     }
 
-    case WM_SIZE:
-        LayoutSourcePropertiesWindow(LOWORD(lParam), HIWORD(lParam));
-        return 0;
-
-    case WM_COMMAND: {
-        const UINT id = LOWORD(wParam);
-        const UINT code = HIWORD(wParam);
-
-        if (id == IDOK) {
-            ApplySourcePropertiesAndClose();
-            return 0;
-        }
-        if (id == IDCANCEL) {
-            CloseSourcePropertiesWindow();
-            return 0;
-        }
-        if (id == kSourceWindowRadioId && code == BN_CLICKED) {
-            if (!m_sourceProperties.windowMode) {
-                m_sourceProperties.windowMode = true;
-                m_sourceProperties.audioChosenManually = false;
+    bool open = true;
+    if (ImGui::Begin(state.title.c_str(), &open,
+            ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize)) {
+        ImGui::TextUnformatted("種別");
+        if (ImGui::RadioButton("ウィンドウ", state.windowMode)) {
+            if (!state.windowMode) {
+                state.windowMode = true;
+                state.audioChosenManually = false;
                 UpdateSourcePropertiesState();
             }
-            return 0;
         }
-        if (id == kSourceDeviceRadioId && code == BN_CLICKED) {
-            if (m_sourceProperties.windowMode) {
-                m_sourceProperties.windowMode = false;
-                m_sourceProperties.audioChosenManually = false;
+        ImGui::SameLine();
+        if (ImGui::RadioButton("キャプチャデバイス", !state.windowMode)) {
+            if (state.windowMode) {
+                state.windowMode = false;
+                state.audioChosenManually = false;
                 UpdateSourcePropertiesState();
             }
-            return 0;
         }
-        if (id == kSourceTargetComboId && code == CBN_SELCHANGE) {
-            if (!m_sourceProperties.populating) {
-                if (!m_sourceProperties.windowMode && !m_sourceProperties.audioChosenManually) {
-                    AutoPairSourcePropertiesAudio();
+
+        ImGui::TextUnformatted("取り込み対象");
+        ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x);
+        char const* targetPreview =
+            (state.targetIndex >= 0 &&
+                state.targetIndex < static_cast<int>(state.targetLabels.size()))
+            ? state.targetLabels[static_cast<size_t>(state.targetIndex)].c_str()
+            : "";
+        if (ImGui::BeginCombo("##target", targetPreview, ImGuiComboFlags_HeightLarge)) {
+            for (int i = 0; i < static_cast<int>(state.targetLabels.size()); ++i) {
+                const bool selected = i == state.targetIndex;
+                if (ImGui::Selectable(state.targetLabels[static_cast<size_t>(i)].c_str(), selected)) {
+                    if (state.targetIndex != i) {
+                        state.targetIndex = i;
+                        if (!state.windowMode && !state.audioChosenManually) {
+                            AutoPairSourcePropertiesAudio();
+                        }
+                        UpdateSourcePropertiesHint();
+                    }
                 }
-                UpdateSourcePropertiesHint();
+                if (selected) {
+                    ImGui::SetItemDefaultFocus();
+                }
             }
-            return 0;
+            ImGui::EndCombo();
         }
-        if (id == kSourceAudioComboId && code == CBN_SELCHANGE) {
-            if (!m_sourceProperties.populating) {
-                // ユーザーが選んだら、デバイスを変えても自動で選び直さない。
-                m_sourceProperties.audioChosenManually = true;
-                UpdateSourcePropertiesHint();
+        ImGui::PopItemWidth();
+
+        ImGui::Checkbox("音声を出力する", &state.audioEnabled);
+
+        ImGui::TextUnformatted("音声入力デバイス");
+        ImGui::BeginDisabled(state.windowMode);
+        ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x);
+        char const* audioPreview =
+            (state.audioIndex >= 0 &&
+                state.audioIndex < static_cast<int>(state.audioLabels.size()))
+            ? state.audioLabels[static_cast<size_t>(state.audioIndex)].c_str()
+            : "";
+        if (ImGui::BeginCombo("##audio", audioPreview, ImGuiComboFlags_HeightLarge)) {
+            for (int i = 0; i < static_cast<int>(state.audioLabels.size()); ++i) {
+                const bool selected = i == state.audioIndex;
+                if (ImGui::Selectable(state.audioLabels[static_cast<size_t>(i)].c_str(), selected)) {
+                    if (state.audioIndex != i) {
+                        state.audioIndex = i;
+                        // ユーザーが選んだら、デバイスを変えても自動で選び直さない。
+                        state.audioChosenManually = true;
+                        UpdateSourcePropertiesHint();
+                    }
+                }
+                if (selected) {
+                    ImGui::SetItemDefaultFocus();
+                }
             }
-            return 0;
+            ImGui::EndCombo();
         }
-        return 0;
+        ImGui::PopItemWidth();
+        ImGui::EndDisabled();
+
+        ImGui::TextWrapped("%s", state.hintText.c_str());
+
+        // OK / キャンセルは右下（旧画面のレイアウトと同じ並び）。
+        const float buttonHeight = 28.0f * m_imguiScale;
+        const float okWidth = 108.0f * m_imguiScale;
+        const float cancelWidth = 100.0f * m_imguiScale;
+        const float spacing = ImGui::GetStyle().ItemSpacing.x;
+        ImGui::SetCursorPosY(
+            ImGui::GetWindowHeight() - buttonHeight - ImGui::GetStyle().WindowPadding.y);
+        const float offsetX = (std::max)(
+            0.0f, ImGui::GetContentRegionAvail().x - (okWidth + spacing + cancelWidth));
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + offsetX);
+        if (ImGui::Button("キャンセル", ImVec2(cancelWidth, buttonHeight))) {
+            m_propertiesAction = 2;
+        }
+        ImGui::SameLine();
+        if (justOpened) {
+            // 開いたら OK にフォーカスを置く（旧画面と同じ）。
+            ImGui::SetKeyboardFocusHere();
+        }
+        if (ImGui::Button(
+                state.sourceIndex >= 0 ? "OK（適用）" : "追加",
+                ImVec2(okWidth, buttonHeight))) {
+            m_propertiesAction = 1;
+        }
+
+        // Enter = OK、Esc = キャンセル（旧画面のダイアログ式のキー操作）。
+        // ドロップダウンを開いている間は、その選択操作に譲る。
+        const bool comboOpen =
+            ImGui::IsPopupOpen("##target") || ImGui::IsPopupOpen("##audio");
+        if (!comboOpen) {
+            if (!ImGui::IsAnyItemFocused() &&
+                (ImGui::IsKeyPressed(ImGuiKey_Enter) ||
+                    ImGui::IsKeyPressed(ImGuiKey_KeypadEnter))) {
+                m_propertiesAction = 1;
+            }
+            if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+                m_propertiesAction = 2;
+            }
+        }
     }
+    ImGui::End();
 
-    case WM_CTLCOLORSTATIC:
-        SetBkMode(reinterpret_cast<HDC>(wParam), TRANSPARENT);
-        return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_BTNFACE));
-
-    case WM_KEYDOWN:
-        if (wParam == VK_ESCAPE) {
-            CloseSourcePropertiesWindow();
-            return 0;
-        }
-        break;
-
-    case WM_CLOSE:
-        CloseSourcePropertiesWindow();
-        return 0;
-
-    case WM_DESTROY:
-        m_sourceProperties = SourcePropertiesWindow{};
-        // ダイアログのように、閉じたらメインウィンドウをまた触れるようにする。
-        if (m_hwnd) {
-            EnableWindow(m_hwnd, TRUE);
-            SetForegroundWindow(m_hwnd);
-        }
-        return 0;
-
-    default:
-        break;
+    if (!open) {
+        m_propertiesAction = 2; // × はキャンセル扱い
     }
-    return DefWindowProcW(hwnd, message, wParam, lParam);
 }
 
 void App::ResetSourceCrop(int index) {
