@@ -7,6 +7,8 @@
 #include <commctrl.h> // TRACKBAR_CLASSW（音量スライダー）
 #include <windowsx.h>
 
+#include <cstdio> // swprintf_s（ドラッグの切り分けログ）
+
 #include "imgui.h"
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_win32.h"
@@ -52,6 +54,32 @@ constexpr UINT kCommandScaleNisSharpen = 1205;
 constexpr UINT_PTR kModalRenderTimerId = 1;
 // USER_TIMER_MINIMUM（10ms）以上にする（それより短い値は OS が切り上げる）。
 constexpr UINT kModalRenderIntervalMs = 16;
+
+// ドラッグ（ソースの移動・拡大縮小・トリミング）の切り分け用ログ。
+// 状態が変わったときだけ出す（毎フレーム出すと出力が溢れるため）。
+// 見方: idx=掴んでいるソース番号 / mode=0:なし 1:移動 2:拡大縮小 3:トリミング /
+//       corner=掴んだ角(0..3, -1:角ではない) / cap=0:キャプチャ無し 1:MCV自身 2:他のウィンドウ /
+//       btn=OS 上の左ボタンが押されているか / x,y=マウス位置
+bool g_dragMoveLogged = false; // ドラッグ中の最初のマウス移動を記録済みか
+
+int DragLogCaptureState(HWND self) {
+    const HWND capture = GetCapture();
+    if (capture == nullptr) {
+        return 0;
+    }
+    return capture == self ? 1 : 2;
+}
+
+int DragLogButtonDown() {
+    return (GetKeyState(VK_LBUTTON) & 0x8000) != 0 ? 1 : 0;
+}
+
+void DragLog(wchar_t const* what, int index, int mode, int corner, int capture, int buttonDown, int x, int y) {
+    wchar_t buffer[256];
+    swprintf_s(buffer, L"[MCV/drag] %s idx=%d mode=%d corner=%d cap=%d btn=%d x=%d y=%d\n",
+               what, index, mode, corner, capture, buttonDown, x, y);
+    OutputDebugStringW(buffer);
+}
 
 // Render() の再入防止用。フレームの途中で WM_SIZE / WM_PAINT / WM_TIMER が配送されて
 // Render() が入れ子で呼ばれることがあるため、内側の呼び出しは即 return する。
@@ -615,6 +643,9 @@ LRESULT App::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
         break;
 
     case WM_CAPTURECHANGED:
+        // lParam はキャプチャを受け取ったウィンドウ（hwnd 自身なら 1、他なら 2）。
+        DragLog(L"capture-changed", m_dragIndex, static_cast<int>(m_dragMode), m_dragCorner,
+                reinterpret_cast<HWND>(lParam) == hwnd ? 1 : 2, DragLogButtonDown(), -1, -1);
         ResetDrag();
         return 0;
 
@@ -1551,15 +1582,10 @@ void App::OnKeyDown(WPARAM key) {
 }
 
 void App::OnMouseMove(POINT const& point) {
-    // ドラッグ中に左ボタンの離し損ねを受けたら、ここで必ず終わらせる。
-    // （ImGui にイベントを持っていかれたり、キャプチャが外れたりしても、
-    //   「ソースを掴めないまま」の状態を残さない）
-    if (m_dragIndex >= 0 && (GetKeyState(VK_LBUTTON) & 0x8000) == 0) {
-        ResetDrag();
-        if (GetCapture() == m_hwnd) {
-            ReleaseCapture();
-        }
-    }
+    // ドラッグの終了は WM_LBUTTONUP / WM_CAPTURECHANGED / 右クリックで行う。
+    // 以前はここで GetKeyState(VK_LBUTTON) を見て強制終了していたが、その判定が
+    // ドラッグ開始直後に false になってしまい、「選択枠は出るのに掴んだまま動かせない」
+    // 状態を作っていたため外した。
 
     // ImGui のポップアップやパネルの上では、ホバーやカーソル形状をキャンバス側で変えない。
     // ただしキャンバスのドラッグ中は、ImGui の上を通っても操作を途中で奪わない。
@@ -1577,6 +1603,11 @@ void App::OnMouseMove(POINT const& point) {
     }
 
     if (m_dragIndex >= 0) {
+        if (!g_dragMoveLogged) {
+            g_dragMoveLogged = true;
+            DragLog(L"drag-first-move", m_dragIndex, static_cast<int>(m_dragMode), m_dragCorner,
+                    DragLogCaptureState(m_hwnd), DragLogButtonDown(), point.x, point.y);
+        }
         ApplyDrag(point);
         return;
     }
@@ -1596,6 +1627,8 @@ void App::OnMouseLeave() {
 void App::OnLeftButtonDown(POINT const& point) {
     // ImGui のポップアップやパネルの上のクリックは、キャンバスの操作にしない。
     if (IsImGuiCapturingMouse()) {
+        DragLog(L"down-skip-imgui", m_dragIndex, static_cast<int>(m_dragMode), m_dragCorner,
+                DragLogCaptureState(m_hwnd), DragLogButtonDown(), point.x, point.y);
         return;
     }
 
@@ -1608,6 +1641,8 @@ void App::OnLeftButtonDown(POINT const& point) {
         ResetDrag();
         return;
     }
+
+    g_dragMoveLogged = false;
 
     SourceItem& item = m_sources[static_cast<size_t>(hit)];
 
@@ -1644,10 +1679,15 @@ void App::OnLeftButtonDown(POINT const& point) {
     }
 
     SetCapture(m_hwnd);
+
+    DragLog(L"down-start", m_dragIndex, static_cast<int>(m_dragMode), m_dragCorner,
+            DragLogCaptureState(m_hwnd), DragLogButtonDown(), point.x, point.y);
 }
 
-void App::OnLeftButtonUp(POINT const&) {
+void App::OnLeftButtonUp(POINT const& point) {
     if (m_dragIndex >= 0) {
+        DragLog(L"up-end", m_dragIndex, static_cast<int>(m_dragMode), m_dragCorner,
+                DragLogCaptureState(m_hwnd), DragLogButtonDown(), point.x, point.y);
         ResetDrag();
         if (GetCapture() == m_hwnd) {
             ReleaseCapture();
@@ -1679,6 +1719,12 @@ void App::OnRightButtonUp(POINT const& point) {
 }
 
 void App::ResetDrag() {
+    if (m_dragIndex >= 0) {
+        // どの経路でドラッグが解除されたか分かるように、掴んでいた状態を出す。
+        DragLog(L"reset", m_dragIndex, static_cast<int>(m_dragMode), m_dragCorner,
+                DragLogCaptureState(m_hwnd), DragLogButtonDown(), -1, -1);
+    }
+    g_dragMoveLogged = false;
     m_dragIndex = -1;
     m_dragCorner = -1;
     m_dragMode = DragMode::None;
