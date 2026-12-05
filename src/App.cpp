@@ -649,7 +649,12 @@ LRESULT App::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
 
     case WM_TIMER:
         if (wParam == kModalRenderTimerId) {
-            RenderModalFrame();
+            if (m_modalFrameDrawn) {
+                // リサイズ中の WM_SIZE など、タイマーの直前に描いたばかりなら今回は見送る。
+                m_modalFrameDrawn = false;
+            } else {
+                RenderModalFrame();
+            }
             return 0;
         }
         break;
@@ -855,6 +860,9 @@ void App::Render() {
             CloseSourcePropertiesWindow();
         }
     }
+
+    // モーダルループ用タイマーが「直前に描いたか」を判定するための印。
+    m_modalFrameDrawn = true;
 }
 
 // モーダルループ中にタイマーから呼ばれる 1 フレーム。
@@ -875,6 +883,10 @@ void App::RenderModalFrame() {
     }
 
     Render();
+
+    // ここで描いたぶんは「タイマー由来」として印を戻す（WM_TIMER 側で見送るのは、
+    // WM_SIZE などタイマー以外が直前に描いたときだけ）。
+    m_modalFrameDrawn = false;
 }
 
 // メニュー操作中・移動／リサイズ中のどちらかであれば描画用タイマーを動かし、

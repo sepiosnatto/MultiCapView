@@ -301,6 +301,8 @@ third_party/imgui/      Dear ImGui v1.93.1（ソース取り込み。右クリ�
   `Render()` を回します（移動中は `WM_SIZE` が来ないので、タイマー側でもクライアントサイズに合わせて
   `Renderer::Resize` を呼びます。変わっていなければ何もしません）。`WM_EXITMENULOOP` / `WM_EXITSIZEMOVE` で
   両方のモーダル状態が解除されたら `KillTimer` します（ENTER / EXIT は入れ子になることがあるので深さで数えます）。
+  リサイズ中は `WM_SIZE` からも `Render()` が呼ばれるので、タイマーの前回の呼び出し以降に描いていたら
+  その回のタイマーは見送ります（`Present(1)` が 2 回続いてドラッグが重くならないように）。
   `Render()` はフレームの途中で `WM_SIZE` / `WM_PAINT` / `WM_TIMER` から呼ばれることがあるため、
   `m_rendering` で再入を防いでいます（`BeginFrame` / `EndFrame` を入れ子にしない）。
 - **トリミング**: ソースは正規化クロップ矩形 `cropLeft, cropTop, cropRight, cropBottom`（初期値 0, 0, 1, 1）を持ち、

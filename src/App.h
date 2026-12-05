@@ -294,6 +294,10 @@ private:
     UINT m_menuLoopDepth = 0;  // WM_ENTERMENULOOP の入れ子の深さ
     UINT m_sizeMoveDepth = 0;  // WM_ENTERSIZEMOVE の入れ子の深さ
     bool m_modalRenderTimer = false; // 描画用タイマーが動いているか
+    // タイマーの前回の呼び出し以降に 1 フレーム描いたか。リサイズ中は WM_SIZE からも
+    // Render() が呼ばれるので、その直後の WM_TIMER は描かない
+    // （Present(1) が 2 回続くと、モーダルループが vsync 待ちで 2 倍詰まる）。
+    bool m_modalFrameDrawn = false;
     // Render() の再入防止（フレームの途中で WM_SIZE / WM_PAINT / WM_TIMER から
     // 呼ばれることがある。BeginFrame / EndFrame が入れ子にならないようにする）。
     bool m_rendering = false;
