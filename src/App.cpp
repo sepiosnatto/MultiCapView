@@ -644,9 +644,17 @@ LRESULT App::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
 
     case WM_CAPTURECHANGED:
         // lParam はキャプチャを受け取ったウィンドウ（hwnd 自身なら 1、他なら 2）。
-        DragLog(L"capture-changed", m_dragIndex, static_cast<int>(m_dragMode), m_dragCorner,
-                reinterpret_cast<HWND>(lParam) == hwnd ? 1 : 2, DragLogButtonDown(), -1, -1);
-        ResetDrag();
+        // ImGui が WM_LBUTTONDOWN の先頭で SetCapture したあと、こちらが改めて
+        // SetCapture(hwnd) すると「hwnd 自身が受け取った」通知が来る。それは自分が
+        // キャプチャを持ち続けているだけなので、ドラッグは解除しない。
+        {
+            const HWND newCapture = reinterpret_cast<HWND>(lParam);
+            DragLog(L"capture-changed", m_dragIndex, static_cast<int>(m_dragMode), m_dragCorner,
+                    newCapture == hwnd ? 1 : 2, DragLogButtonDown(), -1, -1);
+            if (newCapture != hwnd) {
+                ResetDrag();
+            }
+        }
         return 0;
 
     case WM_SYSCOMMAND:
@@ -1678,7 +1686,12 @@ void App::OnLeftButtonDown(POINT const& point) {
         m_dragMode = (m_dragCorner >= 0) ? DragMode::Resize : DragMode::Move;
     }
 
-    SetCapture(m_hwnd);
+    // ImGui が WM_LBUTTONDOWN の先頭で SetCapture しているので、ここでは
+    // まだ自ウィンドウが持っていないときだけ取得する（再取得すると
+    // WM_CAPTURECHANGED が飛んでドラッグが始まった直後に切られる）。
+    if (GetCapture() != m_hwnd) {
+        SetCapture(m_hwnd);
+    }
 
     DragLog(L"down-start", m_dragIndex, static_cast<int>(m_dragMode), m_dragCorner,
             DragLogCaptureState(m_hwnd), DragLogButtonDown(), point.x, point.y);
