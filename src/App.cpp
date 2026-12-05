@@ -11,6 +11,11 @@
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_win32.h"
 
+// imgui_impl_win32.h では WndProcHandler の宣言が #if 0 で無効化されている
+// （<windows.h> への依存を持ち込まないための仕様）。ヘッダーの指示通り、
+// 呼び出し側で前方宣言する。
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
 namespace mcv {
 
 namespace {
