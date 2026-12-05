@@ -5,6 +5,7 @@
 #include "Renderer.h"
 #include "ICaptureSource.h"
 #include "AudioMixer.h"
+#include "AudioRoute.h"
 #include "WindowPicker.h"
 #include "VideoDeviceSource.h"
 #include "MonitorList.h"
@@ -79,6 +80,10 @@ private:
         // ソースごとの音量（0.0 - 1.0）。右クリックメニューの「ボリューム...」で変える。
         // 音声を ON にし直すたびにこの値を AudioMixer へ入れ直す。
         float audioVolume = 1.0f;
+
+        // 二重音防止で、このソースのアプリの出力先を仮想デバイスへ逃がしているか。
+        // （逃がしたときだけ、音声 OFF / 削除で元に戻す）
+        bool audioOutputRouted = false;
 
         float CropWidth() const noexcept { return cropRight - cropLeft; }
         float CropHeight() const noexcept { return cropBottom - cropTop; }
@@ -234,6 +239,15 @@ private:
     void StartSourceAudio(int index);
     void SetSourceAudioDevice(int index, std::wstring deviceId, std::wstring deviceName);
 
+    // 二重音防止: ウィンドウのソースの音声を ON にしたとき、そのアプリの Windows の出力先を
+    // メニュー「音声」で選んだ退避先（VB-Cable の CABLE Input など）へ逃がす。
+    // 音声 OFF / ソース削除 / 終了のときに元へ戻す（stop 側は StopSourceAudio が行う）。
+    void RouteSourceAudioOutput(SourceItem& item);
+    void UnrouteSourceAudioOutput(SourceItem& item);
+    void ChooseAudioRouteDestination(std::wstring deviceId, std::wstring friendlyName);
+    void FillAudioRouteMenu(HMENU menu);
+    void RestoreAllAudioRoutes();
+
     // ソースごとの音量（右クリックメニュー「ボリューム...」）
     // キャンバス内の ImGui パネルを 1 つだけ開き、スライダーを動かすたびに AudioMixer へ反映する。
     struct VolumeWindow {
@@ -339,6 +353,12 @@ private:
     // メニューバーの「表示 → スケーリング品質」（チェックマークの更新に使う）
     HMENU m_scaleMenu = nullptr;
     HMENU m_viewMenu = nullptr;
+    // メニューバーの「音声」（二重音防止の出力退避先）。デバイスの一覧はメニューを開くたびに
+    // 作り直す（再生デバイスの抜き差しに追従する）ので、並べたデバイスをここに覚えておく。
+    HMENU m_audioMenu = nullptr;
+    HMENU m_audioRouteMenu = nullptr;
+    std::vector<AudioOutputDeviceEntry> m_audioRouteDevices;
+    AudioRouteController m_audioRoute;
     // メニューバー本体。非表示中も破棄せずに持っておき、表示に戻すときに付け直す
     // （SetMenu で外したメニューは OS が自動で破棄しないため、OnDestroy で破棄する）。
     HMENU m_menuBar = nullptr;

@@ -27,6 +27,7 @@ add_executable(MultiCapView WIN32
     src/DirectShowCommon.cpp
     src/VideoDeviceSource.cpp
     src/AudioMixer.cpp
+    src/AudioRoute.cpp
     src/WindowPicker.cpp
     # Dear ImGui v1.93.1（ソース取り込み。右クリックメニューの表示に使う）
     third_party/imgui/imgui.cpp

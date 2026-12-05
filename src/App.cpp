@@ -44,6 +44,11 @@ constexpr UINT kCommandSourceBack = 1111;   // 「順序 → 最背面へ」
 // 表示メニュー
 constexpr UINT kCommandWindowFullscreen = 1301;
 constexpr UINT kCommandMenuBarVisible = 1302; // 「メニューバーを表示」（トグル）
+// 音声メニュー（二重音防止の出力退避先）
+constexpr UINT kCommandAudioRouteNone = 1400;        // 「なし（無効）」
+constexpr UINT kCommandAudioRouteRestoreAll = 1401;  // 「退避中の出力先をすべて元に戻す」
+constexpr UINT kCommandAudioRouteDeviceBase = 1410;  // ここから接続中の再生デバイス
+constexpr UINT kMaxAudioRouteDevices = 32;
 // ソースプロパティの窓の中のコントロール（OK / キャンセルは IDOK / IDCANCEL を使う）
 // スケーリングの補間モード（5 種類・連番で CheckMenuRadioItem に使う）
 constexpr UINT kCommandScaleNearest = 1201;
@@ -405,6 +410,12 @@ void ShowTextSourceError(HWND owner) {
 App::~App() {
     ShutdownImGui();
     m_sources.clear();
+    // OnDestroy を通らない終わり方（初期化の途中で失敗した等）でも、
+    // 逃がした出力先が残らないようにしておく。
+    if (m_audioRoute.ActiveCount() > 0 || m_audioRoute.PendingRecordCount() > 0) {
+        std::wstring report;
+        m_audioRoute.RestoreAll(report);
+    }
 }
 
 bool App::Initialize(HINSTANCE instance, int showCommand) {
@@ -470,6 +481,28 @@ HMENU App::BuildMenuBar() {
     AppendMenuW(sourceMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(sourceMenu, MF_STRING, kCommandClearSources, L"すべてクリア(&C)");
     AppendMenuW(menuBar, MF_POPUP, reinterpret_cast<UINT_PTR>(sourceMenu), L"ソース(&S)");
+
+    // 音声 → 二重音防止（ウィンドウのソースの音声を ON にしている間だけ、
+    // そのアプリの出力先を仮想デバイスへ逃がして、二重に鳴らないようにする）。
+    // デバイスの一覧はメニューを開くたび（WM_INITMENUPOPUP）に作り直すので、ここでは枠だけ作る。
+    HMENU audioMenu = CreatePopupMenu();
+    HMENU routeMenu = CreatePopupMenu();
+    AppendMenuW(
+        routeMenu, MF_STRING | MF_GRAYED, 0, L"（メニューを開くと読み込みます）");
+    AppendMenuW(
+        audioMenu,
+        MF_POPUP,
+        reinterpret_cast<UINT_PTR>(routeMenu),
+        L"二重音防止の出力退避先(&D)");
+    AppendMenuW(audioMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(
+        audioMenu,
+        MF_STRING,
+        kCommandAudioRouteRestoreAll,
+        L"退避中の出力先をすべて元に戻す(&R)");
+    AppendMenuW(menuBar, MF_POPUP, reinterpret_cast<UINT_PTR>(audioMenu), L"音声(&A)");
+    m_audioMenu = audioMenu;
+    m_audioRouteMenu = routeMenu;
 
     // 表示 → スケーリング品質（5 種類の補間モード）とウィンドウの全画面表示
     HMENU viewMenu = CreatePopupMenu();
@@ -584,6 +617,10 @@ bool App::OnCreate() {
         OutputDebugStringW(L"\n");
     }
 
+    // 二重音防止の設定（退避先と、前回戻せなかった記録）を読む。
+    // 退避先は「なし」が既定なので、勝手に有効化はしない。
+    m_audioRoute.Load();
+
     UpdateTitle();
     UpdateScaleMenuChecks();
     return true;
@@ -638,6 +675,14 @@ LRESULT App::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_COMMAND:
         OnCommand(LOWORD(wParam));
         return 0;
+
+    case WM_INITMENUPOPUP:
+        // 「音声 → 二重音防止の出力退避先」を開くたびに、接続中の再生デバイスで作り直す
+        // （VB-Cable を後から入れた・抜いたときも、開き直せば一覧が合う）。
+        if (reinterpret_cast<HMENU>(wParam) == m_audioRouteMenu) {
+            FillAudioRouteMenu(m_audioRouteMenu);
+        }
+        break;
 
     case WM_KEYDOWN:
         // ImGui のメニューやパネルが開いている間は、キー（矢印・Enter・Esc）は ImGui 側のもの。
@@ -837,6 +882,12 @@ void App::OnDestroy() {
     ResetDrag();
     CloseSourcePropertiesWindow();
     CloseSourceVolumeWindow();
+    // 二重音防止で逃がしたアプリの出力先を必ず元に戻す。
+    // （アプリごとの出力先は Windows が覚えるので、戻さないとそのアプリの音が鳴らなくなる）
+    {
+        std::wstring report;
+        m_audioRoute.RestoreAll(report);
+    }
     m_audio.Stop();
     m_sources.clear();
     m_rtDevice = nullptr;
@@ -851,6 +902,8 @@ void App::OnDestroy() {
         m_menuBar = nullptr;
         m_scaleMenu = nullptr;
         m_viewMenu = nullptr;
+        m_audioMenu = nullptr;
+        m_audioRouteMenu = nullptr;
     }
     PostQuitMessage(0);
 }
@@ -1409,6 +1462,10 @@ bool App::CreateDeviceSourceItem(
 void App::ClearSources() {
     CloseSourcePropertiesWindow();
     CloseSourceVolumeWindow();
+    // 二重音防止で逃がした出力先を元に戻す（音声そのものは RemoveAllSources で止まる）。
+    for (SourceItem& item : m_sources) {
+        UnrouteSourceAudioOutput(item);
+    }
     m_sources.clear();
     m_audio.RemoveAllSources();
     m_selectedIndex = -1;
@@ -1707,6 +1764,12 @@ void App::OnCommand(UINT commandId) {
     case kCommandMenuBarVisible:
         ToggleMenuBar();
         break;
+    case kCommandAudioRouteNone:
+        ChooseAudioRouteDestination(std::wstring(), std::wstring());
+        break;
+    case kCommandAudioRouteRestoreAll:
+        RestoreAllAudioRoutes();
+        break;
     case kCommandScaleNearest:
         SetScaleMode(ScaleMode::NearestNeighbor);
         break;
@@ -1723,6 +1786,15 @@ void App::OnCommand(UINT commandId) {
         SetScaleMode(ScaleMode::NisSharpen);
         break;
     default:
+        // 「二重音防止の出力退避先」のデバイス（メニューを開いたときに並べた順）
+        if (commandId >= kCommandAudioRouteDeviceBase &&
+            commandId < kCommandAudioRouteDeviceBase + kMaxAudioRouteDevices) {
+            const size_t index = static_cast<size_t>(commandId - kCommandAudioRouteDeviceBase);
+            if (index < m_audioRouteDevices.size()) {
+                ChooseAudioRouteDestination(
+                    m_audioRouteDevices[index].id, m_audioRouteDevices[index].friendlyName);
+            }
+        }
         break;
     }
 }
@@ -2549,9 +2621,16 @@ void App::StartSourceAudio(int index) {
     // 1) ウィンドウ（アプリ）のソース: そのアプリの音だけをプロセスループバックで取る。
     const DWORD processId = item.capture->ProcessId();
     if (processId != 0) {
+        // 二重音防止: キャプチャを始める前に、アプリの出力先を退避先へ逃がしておく。
+        // （鳴らしながら出力先を変えると、アプリ側の音声セッションが作り直されて
+        //   取り込みが途切れることがあるため。失敗しても音声は普通に鳴る）
+        RouteSourceAudioOutput(item);
+
         std::wstring error;
         const uint64_t id = m_audio.AddSource(processId, error);
         if (id == 0) {
+            // 音声を取れなかったので、逃がした出力先は元に戻す（無音のままにしない）。
+            UnrouteSourceAudioOutput(item);
             ShowAudioStartError(m_hwnd, error, false);
             return;
         }
@@ -2827,6 +2906,153 @@ void App::StopSourceAudio(SourceItem& item, bool releaseSharedAudio) {
         item.audioSharedGraph = false;
     }
     item.audioEnabled = false;
+
+    // 二重音防止で逃がした出力先を元へ戻す（取り込みを止めてから戻す）。
+    // アプリごとの出力先は Windows が覚えてしまうので、必ず戻す。
+    UnrouteSourceAudioOutput(item);
+}
+
+// ---------------------------------------------------------------------------
+// 二重音防止（アプリごとの出力先の退避）
+// ウィンドウのソースの音声を ON にしている間だけ、そのアプリの Windows の出力先を
+// 仮想デバイス（VB-Cable の CABLE Input など）へ逃がす。プロセスループバックは出力先に
+// 依存せずに取れるので、MCV からは 1 つだけ鳴り、二重に聞こえない。
+// ---------------------------------------------------------------------------
+
+void App::RouteSourceAudioOutput(SourceItem& item) {
+    if (item.audioOutputRouted || !item.capture) {
+        return;
+    }
+    if (!m_audioRoute.IsTargetEnabled()) {
+        return; // 「なし（無効）」のときは何もしない
+    }
+    const DWORD processId = item.capture->ProcessId();
+    if (processId == 0) {
+        return; // キャプチャデバイス・画面全体などは対象外
+    }
+
+    std::wstring reason;
+    if (m_audioRoute.Redirect(processId, reason)) {
+        item.audioOutputRouted = true;
+        return;
+    }
+
+    // 切り替えられなくても、音声そのもの（プロセスループバック）は普通に取れて鳴る。
+    // 二重に聞こえるだけなので、メッセージは出さずにログだけ残す。
+    OutputDebugStringW(L"[MCV/audio] 二重音防止で出力先を退避できませんでした: ");
+    OutputDebugStringW(reason.c_str());
+    OutputDebugStringW(L"\n");
+}
+
+void App::UnrouteSourceAudioOutput(SourceItem& item) {
+    if (!item.audioOutputRouted) {
+        return;
+    }
+    item.audioOutputRouted = false;
+    if (!item.capture) {
+        return;
+    }
+    const DWORD processId = item.capture->ProcessId();
+    if (processId != 0) {
+        m_audioRoute.Restore(processId);
+    }
+}
+
+void App::ChooseAudioRouteDestination(std::wstring deviceId, std::wstring friendlyName) {
+    const bool saved = m_audioRoute.SetTarget(std::move(deviceId), std::move(friendlyName));
+    if (!saved) {
+        OutputDebugStringW(L"[MCV/audio] 二重音防止の設定を mcv_settings.ini に保存できませんでした\n");
+    }
+
+    // すでに音声を出しているソースの「逃がしている」印を、実際の状態に合わせる。
+    // 退避先を選んだ時点で音声 ON のソースは、ここで逃がす（セッション中もすぐ反映）。
+    for (SourceItem& item : m_sources) {
+        if (!item.audioEnabled || !item.capture) {
+            continue;
+        }
+        const DWORD processId = item.capture->ProcessId();
+        if (processId == 0) {
+            continue;
+        }
+        if (m_audioRoute.IsTargetEnabled()) {
+            RouteSourceAudioOutput(item);
+        }
+        item.audioOutputRouted = m_audioRoute.IsRedirected(processId);
+    }
+    UpdateTitle();
+}
+
+// 「音声 → 二重音防止の出力退避先」を開くたびに中身を作り直す（接続中の再生デバイスの一覧）。
+void App::FillAudioRouteMenu(HMENU menu) {
+    if (!menu) {
+        return;
+    }
+    while (GetMenuItemCount(menu) > 0) {
+        DeleteMenu(menu, 0, MF_BYPOSITION);
+    }
+
+    AppendMenuW(menu, MF_STRING, kCommandAudioRouteNone, L"なし（無効）");
+    if (!m_audioRoute.IsTargetEnabled()) {
+        CheckMenuItem(menu, kCommandAudioRouteNone, MF_BYCOMMAND | MF_CHECKED);
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+
+    // この Windows で切り替え自体が使えないときは、そのことを出す（選んでも仄かない）。
+    if (!m_audioRoute.IsAvailable()) {
+        std::wstring label = L"（この Windows では使えません）" +
+                              TruncateMenuText(m_audioRoute.UnavailableReason(), 48);
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, label.c_str());
+        return;
+    }
+
+    m_audioRouteDevices = EnumerateAudioOutputDevices();
+    if (m_audioRouteDevices.empty()) {
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"（接続中の再生デバイスが見つかりません）");
+        return;
+    }
+
+    bool matched = false;
+    const size_t limit =
+        (std::min)(m_audioRouteDevices.size(), static_cast<size_t>(kMaxAudioRouteDevices));
+    for (size_t i = 0; i < limit; ++i) {
+        const AudioOutputDeviceEntry& device = m_audioRouteDevices[i];
+        std::wstring label = device.friendlyName.empty() ? device.id : device.friendlyName;
+        label = TruncateMenuText(label, 60);
+        const UINT commandId = kCommandAudioRouteDeviceBase + static_cast<UINT>(i);
+        AppendMenuW(menu, MF_STRING, commandId, label.c_str());
+        if (m_audioRoute.IsTargetEnabled() && device.id == m_audioRoute.TargetDeviceId()) {
+            CheckMenuItem(menu, commandId, MF_BYCOMMAND | MF_CHECKED);
+            matched = true;
+        }
+    }
+
+    // 選んだデバイスが今つながっていない（VB-Cable を外した等）ときは、そのことを出す。
+    if (m_audioRoute.IsTargetEnabled() && !matched) {
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        std::wstring label = L"（未接続）" + TruncateMenuText(m_audioRoute.TargetDeviceName(), 52);
+        AppendMenuW(menu, MF_STRING | MF_GRAYED | MF_CHECKED, 0, label.c_str());
+    }
+}
+
+void App::RestoreAllAudioRoutes() {
+    std::wstring report;
+    const int restored = m_audioRoute.RestoreAll(report);
+    // ソース側の印も戻す（音声は ON のままなので、次に OFF にしても何もしない）。
+    for (SourceItem& item : m_sources) {
+        item.audioOutputRouted = false;
+    }
+
+    std::wstring message;
+    if (restored > 0) {
+        message = L"アプリの出力先を " + std::to_wstring(restored) + L" 件、元に戻しました。";
+    } else {
+        message = L"戻す必要のある出力先はありませんでした。";
+    }
+    if (!report.empty()) {
+        message += L"\n\n";
+        message += report;
+    }
+    MessageBoxW(m_hwnd, message.c_str(), L"MultiCapView (MCV)", MB_OK | MB_ICONINFORMATION);
 }
 
 int App::CountAudioSources() const {

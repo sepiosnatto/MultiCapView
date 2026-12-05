@@ -148,3 +148,29 @@ README から移した、内部実装の詳細メモです。動作の仕組み�
   `ONE / INV_SRC_ALPHA` のブレンドに切り替えて描きます。アルファを保つシェーダー（`PSTextureAlpha`）と
   バイリニアを使い、透明部分が黒ずまないようにしています。
 
+- **二重音防止（アプリごとの出力先の退避）**: `AudioRoute` が、音声を ON にしているウィンドウの
+  アプリの「既定の出力先」を、指定した仮想デバイス（VB-Cable の `CABLE Input` など）へ切り替えます。
+  プロセスループバックは出力先に依存せずに取れるので、MCV からは 1 つだけ鳴ります。
+  - 使う API: 非公開の WinRT クラス `Windows.Media.Internal.AudioPolicyConfig` の
+    `IAudioPolicyConfigFactory`（音量ミキサーのアプリごとの出力先と同じもの）。
+    `CoCreateInstance` ではなく `RoGetActivationFactory` で取得します。
+  - IID は OS で 2 種類あり、ビルド番号で選びます（`RtlGetVersion` の `dwBuildNumber`）。
+    Windows 11 / Windows 10 21H2 以降（22000 以上）は `{ab3d4648-e242-459f-b02f-541c70306324}`、
+    それ以前（17134 以上）は `{2a59116d-6c4f-45e0-a74f-707e3fef9258}`。
+    Microsoft が OS の途中で IID を変えたためで、vtable の並びはどちらも同じです。
+  - vtable は `IUnknown`(3) → `IInspectable`(3) → 内部メソッド 19 → `SetPersistedDefaultAudioEndpoint`
+    （25 番目）/ `GetPersistedDefaultAudioEndpoint`（26 番目）/ `ClearAllPersistedApplicationDefaultEndpoints`（27 番目）。
+    使わない 19 個も必ず宣言します（省くと別のメソッドを呼んでしまいます）。
+  - デバイス ID は `IMMDevice::GetId` の値を `\?\SWD#MMDEVAPI#{device-id}#{e6327cad-dcec-4949-ae8a-991e976a79d2}`
+    の形に包んで渡し、読み出したときは外します。空 / NULL は「システム既定」。
+    役割（`eConsole` / `eMultimedia`）の両方に同じ値を入れ、元に戻すときも両方戻します。
+  - 安全策: 既知のビルド範囲だけを使い、取得できたオブジェクトのランタイムクラス名と `GetIids` の一覧を
+    確かめてから使います。未公開関数の呼び出しは `__try / __except`（SEH）で包み、vtable がずれて
+    アクセス違反になってもアプリを落とさず、`[MCV/audio]` にログを出して機能だけ止めます。
+    音声セッションがまだ無いアプリでは `E_INVALIDARG`（0x80070057）が返りますが、失敗扱いにしません。
+  - 元に戻す責任: アプリごとの出力先は Windows が覚えるので、音声 OFF・ソース削除・すべてクリア・終了で
+    必ず戻します（参照カウントで、同じアプリのウィンドウが複数あっても最後の 1 つで戻す）。
+    落ちてしまった場合に備えて、逃がす前に「exe のパス + 元の出力先」を `mcv_settings.ini` の
+    `[audio_route_restore]` に残し、次回起動後メニューの `退避中の出力先をすべて元に戻す` で戻せます
+    （同じ記録があるアプリは、その記録を「元の出力先」として使うので、仮想デバイスを元の値として
+    覚えてしまうこともありません）。
