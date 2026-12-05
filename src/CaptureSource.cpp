@@ -10,6 +10,11 @@ namespace mcv {
 
 namespace {
 
+// フレームプールのバッファ数。最小の 2 だと、アプリが 1 枚保持している間に
+// キャプチャ側がもう 1 枚を使うと空きが無くなり、D3D のコンテキストロックを
+// 介した循環待ちで固まることがあったため、余裕を持たせる。
+constexpr int kFramePoolBufferCount = 4;
+
 // VS の「出力」ウィンドウにだけ出る簡易ログ。通常の表示は邪魔しない。
 void DebugLog(wchar_t const* format, ...) {
     wchar_t buffer[512]{};
@@ -117,7 +122,7 @@ void CaptureSource::Start(wgdd::IDirect3DDevice const& rtDevice, ID3D11Device* d
     m_framePool = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(
         m_rtDevice,
         wgdx::DirectXPixelFormat::B8G8R8A8UIntNormalized,
-        2,
+        kFramePoolBufferCount,
         itemSize);
 
     m_session = m_framePool.CreateCaptureSession(m_item);
@@ -181,6 +186,7 @@ void CaptureSource::Stop() {
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         ClosePendingFrameLocked();
+        m_pendingTaken = false;
         m_srv = nullptr;
         m_texture = nullptr;
         m_texFormat = DXGI_FORMAT_UNKNOWN;
@@ -304,8 +310,13 @@ void CaptureSource::ProcessFrame(wgc::Direct3D11CaptureFramePool const& pool) {
             }
             return;
         }
-        ClosePendingFrameLocked(); // 描画されなかった古いフレームを返却
+        if (!m_pendingTaken) {
+            ClosePendingFrameLocked(); // 描画されなかった古いフレームを返却
+        }
+        // 取り出し中（コピー中）のフレームはここでは閉じない。
+        // コピーが終わったときに FinishTakenFrame が閉じる。
         m_pending = frame;
+        m_pendingTaken = false;
         m_pendingContentWidth = contentSize.Width;
         m_pendingContentHeight = contentSize.Height;
         m_aspect = static_cast<float>(contentSize.Width) / static_cast<float>(contentSize.Height);
@@ -336,7 +347,7 @@ void CaptureSource::HandleRecreateRequest() {
         m_framePool.Recreate(
             m_rtDevice,
             wgdx::DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            2,
+            kFramePoolBufferCount,
             ::winrt::Windows::Graphics::SizeInt32{ width, height });
 
         m_poolWidth.store(width);
@@ -371,19 +382,53 @@ void CaptureSource::HandleRecreateRequest() {
     }
 }
 
-ID3D11ShaderResourceView* CaptureSource::CopyPendingFrameLocked(ID3D11DeviceContext* context, ID3D11Device* device) {
-    if (!m_pending) {
+void CaptureSource::FinishTakenFrame(wgc::Direct3D11CaptureFrame const& frame) {
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_pending == frame) {
+            ClosePendingFrameLocked();
+            m_pendingTaken = false;
+            return;
+        }
+    }
+    // 既に新しいフレームへ差し替わっていたら、取り出した古いフレームだけを閉じる
+    // （m_pending 側は次回の AcquireLatest で処理する）。
+    try {
+        frame.Close();
+    } catch (...) {
+    }
+}
+
+ID3D11ShaderResourceView* CaptureSource::CopyPendingFrame(ID3D11DeviceContext* context, ID3D11Device* device) {
+    // m_pending は短いロックで取り出すだけにする。D3D のコピー
+    // （CopySubresourceRegion）はロックの外で行う。
+    // 以前はコピーの間ずっとロックを持っていたため、コピーがドライバ側の
+    // コンテキストロック待ちになると、フレームの受け渡し（ProcessFrame）も
+    // プールのバッファ返却も止まって循環待ちになっていた。
+    wgc::Direct3D11CaptureFrame frame{ nullptr };
+    int pendingContentWidth = 0;
+    int pendingContentHeight = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        frame = m_pending;
+        pendingContentWidth = m_pendingContentWidth;
+        pendingContentHeight = m_pendingContentHeight;
+        if (frame) {
+            m_pendingTaken = true;
+        }
+    }
+    if (!frame) {
         return m_srv.get();
     }
 
-    auto frameTexture = GetTextureFromSurface(m_pending.Surface());
+    auto frameTexture = GetTextureFromSurface(frame.Surface());
     if (!frameTexture) {
         const uint64_t failures = m_textureFailures.fetch_add(1) + 1;
         if (failures <= 3 || (failures % 120) == 0) {
             DebugLog(L"フレームのサーフェスから D3D11 テクスチャを取得できません (%llu 回目)",
                 static_cast<unsigned long long>(failures));
         }
-        ClosePendingFrameLocked();
+        FinishTakenFrame(frame);
         return m_srv.get();
     }
 
@@ -395,13 +440,13 @@ ID3D11ShaderResourceView* CaptureSource::CopyPendingFrameLocked(ID3D11DeviceCont
 
     // 映像サイズ（ContentSize）とプールのサーフェスサイズがずれていても、
     // 実際に存在する範囲だけをコピーして描く。
-    int copyWidth = m_pendingContentWidth > 0 ? m_pendingContentWidth : frameWidth;
-    int copyHeight = m_pendingContentHeight > 0 ? m_pendingContentHeight : frameHeight;
+    int copyWidth = pendingContentWidth > 0 ? pendingContentWidth : frameWidth;
+    int copyHeight = pendingContentHeight > 0 ? pendingContentHeight : frameHeight;
     copyWidth = (std::min)(copyWidth, frameWidth);
     copyHeight = (std::min)(copyHeight, frameHeight);
 
     if (copyWidth <= 0 || copyHeight <= 0) {
-        ClosePendingFrameLocked();
+        FinishTakenFrame(frame);
         return m_srv.get();
     }
 
@@ -474,11 +519,14 @@ ID3D11ShaderResourceView* CaptureSource::CopyPendingFrameLocked(ID3D11DeviceCont
             0,
             &sourceBox);
 
-        m_aspect = static_cast<float>(copyWidth) / static_cast<float>(copyHeight);
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_aspect = static_cast<float>(copyWidth) / static_cast<float>(copyHeight);
+        }
         m_framesCopied.fetch_add(1, std::memory_order_relaxed);
     }
 
-    ClosePendingFrameLocked();
+    FinishTakenFrame(frame);
     return m_srv.get();
 }
 
@@ -489,17 +537,14 @@ ID3D11ShaderResourceView* CaptureSource::AcquireLatest(ID3D11DeviceContext* cont
 
     ID3D11ShaderResourceView* result = nullptr;
     try {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        result = CopyPendingFrameLocked(context, device);
+        result = CopyPendingFrame(context, device);
     } catch (hresult_error const& error) {
         const uint64_t failures = m_textureFailures.fetch_add(1) + 1;
         if (failures <= 3 || (failures % 120) == 0) {
             DebugLog(L"フレームのコピーで例外: %s", DescribeError(error).c_str());
         }
-        std::lock_guard<std::mutex> lock(m_mutex);
         result = m_srv.get();
     } catch (...) {
-        std::lock_guard<std::mutex> lock(m_mutex);
         result = m_srv.get();
     }
 

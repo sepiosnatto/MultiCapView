@@ -43,8 +43,13 @@ private:
     void ClosePendingFrameLocked();
     void WaitForCallbackIdle();
 
-    // m_mutex を保持した状態で呼ぶ。受け取ったフレームを自前のテクスチャへコピーして SRV を返す。
-    ID3D11ShaderResourceView* CopyPendingFrameLocked(ID3D11DeviceContext* context, ID3D11Device* device);
+    // 描画スレッドから呼ぶ。受け取ったフレームを自前のテクスチャへコピーして SRV を返す。
+    // m_pending の取り出しは短いロックで済ませ、D3D のコピーはロックの外で行う
+    // （コピーがドライバ側で待たされても、フレームの受け渡しが止まらないように）。
+    ID3D11ShaderResourceView* CopyPendingFrame(ID3D11DeviceContext* context, ID3D11Device* device);
+    // CopyPendingFrame が取り出したフレームの後片付け。
+    // m_pending がまだ同じフレームなら閉じて空にし、差し替わっていたら古い方だけを閉じる。
+    void FinishTakenFrame(wgc::Direct3D11CaptureFrame const& frame);
 
     // プールのサイズが実際の映像サイズと合っていないときに Recreate する。
     // Recreate はフレームプールを作ったのと同じスレッド（＝描画スレッド）から呼ぶ必要があるため、
@@ -74,6 +79,9 @@ private:
 
     mutable std::mutex m_mutex;
     wgc::Direct3D11CaptureFrame m_pending{ nullptr };
+    // m_pending を描画スレッドが取り出してコピー中かどうか。
+    // コピー中のフレームは ProcessFrame 側で閉じない（閉じるのは FinishTakenFrame）。
+    bool m_pendingTaken = false;
     int m_pendingContentWidth = 0;
     int m_pendingContentHeight = 0;
     winrt::com_ptr<ID3D11Texture2D> m_texture;
