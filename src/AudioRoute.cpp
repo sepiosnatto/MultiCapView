@@ -59,7 +59,9 @@ constexpr int kMaxPendingRecords = 16;
 constexpr wchar_t kActivatableClass[] = L"Windows.Media.Internal.AudioPolicyConfig";
 
 // アプリごとの出力先を指定するときに Windows が内部で使う形
-constexpr wchar_t kMmDevApiToken[] = L"\\?\\SWD#MMDEVAPI#";
+// 実際の文字列は \\?\SWD#MMDEVAPI#（Win32 のデバイスインターフェースパス）で、
+// 先頭の 2 本のバックスラッシュが欠けると Set が E_INVALIDARG (0x80070057) を返す。
+constexpr wchar_t kMmDevApiToken[] = L"\\\\?\\SWD#MMDEVAPI#";
 constexpr wchar_t kRenderInterface[] = L"#{e6327cad-dcec-4949-ae8a-991e976a79d2}";
 constexpr wchar_t kCaptureInterface[] = L"#{2eef81be-33fa-4800-9670-1cd474972c3f}";
 
@@ -599,12 +601,14 @@ bool AudioRouteController::ApplyEndpoints(
         if (SUCCEEDED(hr)) {
             continue;
         }
-        if (IsBenignFailure(hr)) {
-            // 鳴っていないアプリではこの HRESULT が返る。指定そのものは記録される。
-            RouteLog(L"SetPersistedDefaultAudioEndpoint(pid=%lu, role=%d): 音声セッションが無いため未確認（%s）",
+        if (hr == kAudclntResourceInvalidated) {
+            // 音声サービス側の状態が変わっただけ。指定そのものは記録される。
+            RouteLog(L"SetPersistedDefaultAudioEndpoint(pid=%lu, role=%d): 音声デバイスが無効化されていたため未確認（%s）",
                 static_cast<unsigned long>(processId), target.role, HresultText(hr).c_str());
             continue;
         }
+        // ここに来る E_INVALIDARG (0x80070057) はパラメーター不正（デバイス ID の形など）。
+        // 成功扱いにすると「退避しました」と誤ってログが出るので、エラーとして返す。
         error = L"出力先を変更できませんでした（" + HresultText(hr) + L"）";
         RouteLog(L"SetPersistedDefaultAudioEndpoint(pid=%lu, role=%d): %s",
             static_cast<unsigned long>(processId), target.role, error.c_str());
