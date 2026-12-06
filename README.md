@@ -350,6 +350,7 @@ src/VideoDeviceSource.h, .cpp  DirectShow による映像キャプチャデバ�
 src/DirectShowCommon.h, .cpp   qedit.h を使わない SampleGrabber の定義と DirectShow のヘルパー
 src/AudioMixer.h, .cpp      WASAPI プロセスループバック / 録音デバイスの取得と、既定デバイスへのミックス出力
 src/AudioGraphTap.h         映像と同じ DirectShow グラフに録音デバイスを同居させるタップ
+src/AudioRoute.h, .cpp      二重音防止（音声 ON 中だけ対象アプリの出力先を仮想デバイス等へ退避・復元）
 src/WindowPicker.h, .cpp    キャプチャ可能なウィンドウの列挙と選択メニュー
 src/ProfileStore.h, .cpp    レイアウトの保存・復元（mcv_profiles.ini）。前回の状態と名前付きプロファイル
 src/AppUpdater.h, .cpp     アップデートの確認・ダウンロード・SHA-256 検証・自己差し替え（WinHTTP / BCrypt）
