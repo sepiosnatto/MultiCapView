@@ -102,6 +102,9 @@ private:
         bool waiting = false;
         // 待機中に復帰させる音声の状態（待機に入る前の audioEnabled）。
         bool waitingAudio = false;
+        // 相手は見つかったが開けなかったときの、次の挑戦時刻（GetTickCount64）。
+        // 他のアプリがデバイスを使っているときに、1.75 秒ごとに開き直さないための間隔。
+        uint64_t retryAfterTick = 0;
 
         float CropWidth() const noexcept { return cropRight - cropLeft; }
         float CropHeight() const noexcept { return cropBottom - cropTop; }

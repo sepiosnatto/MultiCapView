@@ -75,6 +75,8 @@ constexpr UINT kModalRenderIntervalMs = 16;
 // メニュー操作やドラッグの邪魔をしないよう、1.75 秒に 1 回だけ軽く見回す。
 constexpr UINT_PTR kWaitingTimerId = 2;
 constexpr UINT kWaitingIntervalMs = 1750;
+// 「相手は見つかったけれど開けなかった」ときの、次の挑戦までの間隔。
+constexpr uint64_t kWaitingRetryDelayMs = 5000;
 
 // Render() の再入防止用。フレームの途中で WM_SIZE / WM_PAINT / WM_TIMER が配送されて
 // Render() が入れ子で呼ばれることがあるため、内側の呼び出しは即 return する。
@@ -5268,6 +5270,11 @@ void App::CheckWaitingSources() {
         if (!m_sources[i].waiting) {
             continue;
         }
+        // この前「見つかったけれど開けなかった」ソースは、少し間を空ける
+        // （他のアプリがデバイスを使っているときに、毎回開き直さないため）。
+        if (m_sources[i].retryAfterTick != 0 && GetTickCount64() < m_sources[i].retryAfterTick) {
+            continue;
+        }
         // 1 つ繋がったら、次のタイマーで残りを探す（1 回のタイマーで重い処理を続けない）。
         if (ReconnectWaitingSource(i)) {
             break;
@@ -5287,6 +5294,7 @@ bool App::ReconnectWaitingSource(size_t index) {
     }
 
     item.waiting = false;
+    item.retryAfterTick = 0;
     if (item.canvasFit) {
         FitSourceToCanvas(static_cast<int>(index));
     }
@@ -5312,7 +5320,11 @@ bool App::TryStartSource(SourceItem& item) {
     switch (item.restoreKind) {
     case SavedKind::Text:
         // 字幕は相手を探す必要がない（作れなかったときだけ待機になる）。
-        return CreateTextSourceItem(item, item.restoreText, true);
+        if (!CreateTextSourceItem(item, item.restoreText, true)) {
+            item.retryAfterTick = GetTickCount64() + kWaitingRetryDelayMs;
+            return false;
+        }
+        return true;
 
     case SavedKind::Monitor: {
         const std::vector<MonitorEntry> monitors = EnumerateMonitors();
@@ -5344,7 +5356,12 @@ bool App::TryStartSource(SourceItem& item) {
         if (monitor == nullptr) {
             return false;
         }
-        return CreateMonitorSourceItem(item, monitor, label, true);
+        if (!CreateMonitorSourceItem(item, monitor, label, true)) {
+            // 見つかったのに開けなかった（他のアプリが使っている等）: 少し間を空ける
+            item.retryAfterTick = GetTickCount64() + kWaitingRetryDelayMs;
+            return false;
+        }
+        return true;
     }
 
     case SavedKind::CaptureDevice: {
@@ -5383,8 +5400,13 @@ bool App::TryStartSource(SourceItem& item) {
                 // 前の録音デバイスが無くなっている可能性があるので、音声なしで試す。
                 item.audioDeviceId.clear();
                 item.audioDeviceName.clear();
-                return CreateDeviceSourceItem(item, matched, std::wstring(), std::wstring(), false, true);
+                if (CreateDeviceSourceItem(
+                        item, matched, std::wstring(), std::wstring(), false, true)) {
+                    return true;
+                }
             }
+            // 見つかったのに開けなかった（他のアプリが使っている等）: 少し間を空ける
+            item.retryAfterTick = GetTickCount64() + kWaitingRetryDelayMs;
             return false;
         }
         return true;
@@ -5426,7 +5448,12 @@ bool App::TryStartSource(SourceItem& item) {
             return false;
         }
         const WindowEntry entry = windows[static_cast<size_t>(chosen)];
-        return CreateWindowSourceItem(item, entry, true);
+        if (!CreateWindowSourceItem(item, entry, true)) {
+            // 見つかったのに開けなかった（管理者権限のウィンドウ等）: 少し間を空ける
+            item.retryAfterTick = GetTickCount64() + kWaitingRetryDelayMs;
+            return false;
+        }
+        return true;
     }
     }
 }
@@ -5502,6 +5529,7 @@ void App::MoveSourceToWaiting(size_t index) {
     item.audioEnabled = false;
 
     item.waiting = true;
+    item.retryAfterTick = 0; // 次はすぐに探しに行く
     UpdateWaitingTimer();
     UpdateTitle();
 }
