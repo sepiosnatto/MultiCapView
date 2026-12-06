@@ -11,6 +11,7 @@
 #include "MonitorList.h"
 #include "ProfileStore.h"
 #include "TextSource.h"
+#include "AppUpdater.h"
 
 namespace mcv {
 
@@ -388,6 +389,38 @@ private:
     void SetScaleMode(ScaleMode mode);
     void UpdateScaleMenuChecks();
 
+    // ------------------------------------------------------------------
+    // アップデート（GitHub Releases の確認・通知・ワンクリック更新）
+    // ------------------------------------------------------------------
+    // manual … メニュー「ヘルプ → アップデートを確認」から（結果を必ず表示する）。
+    //          起動時の自動確認は false（新しいバージョンがあるときだけ知らせる）。
+    void StartUpdateCheck(bool manual);
+    // 確認の結果とダウンロードの進み具合を見て、パネルを出したり適用したりする（Render の先頭）。
+    void PollUpdater();
+    // アップデートのパネルの状態
+    enum class UpdatePanelMode {
+        Checking,       // 最新版を確認しています
+        Available,      // 新しいバージョンがあります（ダウンロードの進捗もここ）
+        UpToDate,       // 最新版です
+        CheckFailed,    // 確認できませんでした
+        DownloadFailed, // ダウンロード・検証に失敗した
+    };
+    struct UpdateWindowState {
+        bool open = false;
+        bool requested = false; // 次の描画フレームで開く要求
+        UpdatePanelMode mode = UpdatePanelMode::Checking;
+        int action = 0;         // 1: 閉じる（／中止）, 2: 今すぐ更新, 3: 適用（フレームの外で実行）
+        std::string title;      // パネルのタイトル（UTF-8、「##UpdatePanel」を含む）
+        std::string message;    // 失敗の理由など
+        std::string versionLine; // 「新しいバージョン v0.2.0 があります。」
+        std::string notesUtf8;  // リリースノートの抜粋（UTF-8）
+    };
+    void ShowUpdateWindow(UpdatePanelMode mode);
+    void CloseUpdateWindow();
+    void BuildUpdatePanel();
+    // 「今すぐ更新」でダウンロードが終わったあと、差し替え役を起動してこのプロセスを終了する。
+    void ApplyDownloadedUpdate();
+
     HINSTANCE m_instance = nullptr;
     HWND m_hwnd = nullptr;
     Renderer m_renderer;
@@ -454,6 +487,12 @@ private:
     std::wstring m_currentProfileName; // いま適用しているプロファイル（タイトルと初期名に使う）
     bool m_sessionSaved = false;       // 終了時の自動保存を済ませたか
     SaveProfileWindow m_saveProfileWindow;
+
+    // アップデート（GitHub Releases の確認・通知・ワンクリック更新）
+    AppUpdater m_updater;
+    UpdateWindowState m_updateWindow;
+    // メニューから確認を頼んだか（起動時の自動確認と区別して、結果を必ず見せる）
+    bool m_manualUpdateCheck = false;
     // 待機中ソースの自動再接続用タイマーが動いているか
     bool m_waitingTimer = false;
 

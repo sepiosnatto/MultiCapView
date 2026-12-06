@@ -214,3 +214,27 @@ README から移した、内部実装の詳細メモです。動作の仕組み�
   `今すぐ再接続を試す` を足しています。
 - `SourceItemKind` は `capture` が無いとき `restoreKind` を返すので、待機中でもソースプロパティの
   「種別」や一覧が正しく出ます。字幕は `restoreText` から設定を戻します。
+
+## アップデート（GitHub Releases の確認・ダウンロード・自己差し替え）
+
+- 通信は `WinHTTP`、ハッシュは `BCrypt` だけで行います（外部ライブラリなし。`winhttp.lib` / `bcrypt.lib` をリンク）。
+- バージョンは `MCV_APP_VERSION`（CMake の `project(VERSION ...)` が既定値。Release ビルドでは
+  `scripts/build-release.ps1` がタグ名 `v0.2.0` → `0.2.0` を `-DMCV_APP_VERSION=...` で渡す）を
+  `L"" MCV_APP_VERSION` でワイド文字列にしています。比較は `major.minor.patch` の数値だけ
+  （`-beta` などの後ろは無視）です。
+- 確認とダウンロードはどちらも別スレッドです。状態は `AppUpdater::SharedState`（mutex + atomic）に置き、
+  `App::Render()` の先頭で `PollUpdater()` が結果を拾って ImGui のパネルを出します。
+  スレッドは状態を `shared_ptr` で持つので、ダウンロード中にアプリを閉じても待たずに終われます。
+- 起動時の確認は失敗しても何も出しません。手動（`ヘルプ → アップデートを確認...`）のときだけ
+  「最新版です」「確認できませんでした（理由）」を出します。
+- ダウンロードは exe の隣の `MultiCapView.exe.new`（書き込めないときは `%TEMP%\MultiCapView-update\`）へ。
+  `.sha256` を先に取り、exe を保存してから `BCrypt` で SHA-256 を計算して一致を確かめます。
+  リダイレクト（`github.com` → `objects.githubusercontent.com`）は
+  `WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS` で WinHTTP に追わせます。
+- 差し替えは `.bat` を使わず、`MultiCapView.exe.new --apply-update <元PID> "<元exeパス>"` として自分自身を起動します。
+  `wWinMain` の先頭でこの引数を見て GUI を出さずに動き、`OpenProcess(SYNCHRONIZE)` で元のプロセスの終了を待ち、
+  `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)`（250ms × 40 回リトライ）で上書きしてから新しい exe を起動します。
+  元のプロセスは、レイアウトの保存（`SaveSessionLayout`）と、二重音防止で逃がした出力先の復元
+  （`AudioRouteController::RestoreAll`）をしてから終了します。
+- 更新後の起動には `--cleanup-update <path>` が付き、残った `.sha256` を消します。通常起動時にも
+  古い `MultiCapView.exe.new` / `.new.sha256` を片付けます（前回の更新が途中で失敗したときのため）。

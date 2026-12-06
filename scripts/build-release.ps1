@@ -17,6 +17,21 @@ function Write-Step([string]$text) {
     Write-Host "=== $text ==="
 }
 
+# 0. アプリのバージョンを決める
+#    タグからビルドするときは、タグ名（v0.2.0 → 0.2.0）をアプリのバージョンにして
+#    CMake へ -DMCV_APP_VERSION=... で渡す（「ヘルプ」メニューの表示とアップデート確認に使う）。
+$versionFromTag = $null
+$tagForVersion = $Tag
+if ([string]::IsNullOrWhiteSpace($tagForVersion) -and $env:GITHUB_REF -like 'refs/tags/*') {
+    $tagForVersion = $env:GITHUB_REF.Substring('refs/tags/'.Length)
+}
+if (-not [string]::IsNullOrWhiteSpace($tagForVersion)) {
+    if ($tagForVersion -notmatch '^[vV]?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.\-]+)?)$') {
+        throw "タグ名からバージョンを読み取れません: $tagForVersion（例: v0.2.0）"
+    }
+    $versionFromTag = $Matches[1]
+}
+
 # 1. Visual Studio の C++ ビルド環境に入る（VS 2022 / 2026 のどちらでもよい）
 Write-Step 'Visual Studio のビルド環境を準備'
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
@@ -40,7 +55,18 @@ Enter-VsDevShell -VsInstallPath $vsPath -SkipAutomaticLocation -DevCmdArguments 
 
 # 2. 構成とビルド（Ninja + MSVC。Visual Studio のジェネレーター名に依存しない）
 Write-Step 'CMake の構成（Ninja / Release / x64 / ランタイム静的リンク）'
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMCV_STATIC_RUNTIME=ON
+$cmakeArgs = @(
+    '-S', '.',
+    '-B', 'build',
+    '-G', 'Ninja',
+    '-DCMAKE_BUILD_TYPE=Release',
+    '-DMCV_STATIC_RUNTIME=ON'
+)
+if ($versionFromTag) {
+    Write-Host "アプリのバージョン（タグから）: $versionFromTag"
+    $cmakeArgs += "-DMCV_APP_VERSION=$versionFromTag"
+}
+cmake @cmakeArgs
 if ($LASTEXITCODE -ne 0) {
     throw "CMake の構成に失敗しました (exit $LASTEXITCODE)"
 }
@@ -51,13 +77,17 @@ if ($LASTEXITCODE -ne 0) {
     throw "ビルドに失敗しました (exit $LASTEXITCODE)"
 }
 
-# 3. バージョンを CMakeLists.txt から読む（ログ用）
-$match = Select-String -Path CMakeLists.txt `
-    -Pattern 'project\s*\(\s*MultiCapView\s+VERSION\s+([0-9]+(?:\.[0-9]+)*)' | Select-Object -First 1
-if (-not $match) {
-    throw 'CMakeLists.txt からバージョンを読み取れませんでした'
+# 3. バージョンを決める（ログと、成果物の確認用）
+if ($versionFromTag) {
+    $version = $versionFromTag
+} else {
+    $match = Select-String -Path CMakeLists.txt `
+        -Pattern 'project\s*\(\s*MultiCapView\s+VERSION\s+([0-9]+(?:\.[0-9]+)*)' | Select-Object -First 1
+    if (-not $match) {
+        throw 'CMakeLists.txt からバージョンを読み取れませんでした'
+    }
+    $version = $match.Matches[0].Groups[1].Value
 }
-$version = $match.Matches[0].Groups[1].Value
 Write-Host "MultiCapView $version"
 
 # 4. 成果物（exe と SHA-256）を dist にまとめる

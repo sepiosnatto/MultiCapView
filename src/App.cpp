@@ -8,6 +8,7 @@
 #include <windowsx.h>
 
 #include <cstring> // memcpy（ImGui の入力欄のバッファ）
+#include <cstdio>  // snprintf（アップデートの進捗表示）
 
 #include "imgui.h"
 #include "imgui_impl_dx11.h"
@@ -64,6 +65,9 @@ constexpr UINT kCommandProfileApplyBase = 1510;  // ここから保存済みプ�
 constexpr UINT kCommandProfileDeleteBase = 1540; // ここから「プロファイルを削除」のサブメニュー
 // 一覧に並べる上限（コマンド ID が重ならない範囲に収める）
 constexpr size_t kMaxProfileMenuItems = 30;
+
+// メニューバー「ヘルプ」
+constexpr UINT kCommandCheckUpdate = 1601; // 「アップデートを確認...」
 
 // モーダルループ（メニュー操作中・ウィンドウの移動／リサイズ中）の描画用タイマー。
 // その間はメインループの Render() が回らないので、タイマーで描き続けて映像を止めない。
@@ -183,6 +187,14 @@ std::wstring TruncateMenuText(std::wstring const& text, size_t maxLength) {
         return text;
     }
     return text.substr(0, maxLength - 1) + L"…";
+}
+
+// リリースノートの抜粋（長いとパネルに入りきらないので、先頭だけを出す）。
+std::wstring ExcerptText(std::wstring const& text, size_t maxLength) {
+    if (text.size() <= maxLength) {
+        return text;
+    }
+    return text.substr(0, maxLength) + L"\n…（以下略）";
 }
 
 // ImGui の表示用に UTF-8 へ変換する。
@@ -720,6 +732,14 @@ HMENU App::BuildMenuBar() {
     AppendMenuW(fileMenu, MF_STRING, kCommandExit, L"終了(&X)\tAlt+F4");
     AppendMenuW(menuBar, MF_POPUP, reinterpret_cast<UINT_PTR>(fileMenu), L"ファイル(&F)");
 
+    // ヘルプ: アップデートの確認と、いまのバージョンの表記。
+    HMENU helpMenu = CreatePopupMenu();
+    AppendMenuW(helpMenu, MF_STRING, kCommandCheckUpdate, L"アップデートを確認(&U)...");
+    AppendMenuW(helpMenu, MF_SEPARATOR, 0, nullptr);
+    const std::wstring versionLabel = L"バージョン " + CurrentAppVersion();
+    AppendMenuW(helpMenu, MF_STRING | MF_GRAYED, 0, versionLabel.c_str());
+    AppendMenuW(menuBar, MF_POPUP, reinterpret_cast<UINT_PTR>(helpMenu), L"ヘルプ(&H)");
+
     return menuBar;
 }
 
@@ -829,6 +849,10 @@ bool App::OnCreate() {
 
     UpdateTitle();
     UpdateScaleMenuChecks();
+
+    // 起動時に、GitHub の最新リリースを裏で確認する（別スレッド。失敗しても何も出さない）。
+    // 新しいバージョンが見つかったときだけ、小さなパネルで知らせる。
+    StartUpdateCheck(false);
     return true;
 }
 
@@ -857,7 +881,8 @@ LRESULT App::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     const bool uiActive = m_contextMenuRequested || m_contextMenuOpen ||
         m_volumeWindow.requested || m_volumeWindow.open ||
         m_sourceProperties.requested || m_sourceProperties.open ||
-        m_saveProfileWindow.requested || m_saveProfileWindow.open;
+        m_saveProfileWindow.requested || m_saveProfileWindow.open ||
+        m_updateWindow.requested || m_updateWindow.open;
 
     // UI を操作している間はキャンバス側のホバー表示を消す
     // （パネルを開いているのにソースの枠・音声ドットが残らないように）。
@@ -1185,6 +1210,9 @@ void App::Render() {
 
     PruneClosedSources();
 
+    // アップデートの確認結果とダウンロードの進み具合を見る（見つかったらパネルを出す）。
+    PollUpdater();
+
     if (!m_renderer.BeginFrame(0.055f, 0.063f, 0.075f, 1.0f)) {
         return;
     }
@@ -1296,6 +1324,7 @@ void App::Render() {
         BuildVolumePanel();
         BuildSourcePropertiesPanel();
         BuildSaveProfilePanel();
+        BuildUpdatePanel();
         BuildWaitingOverlay();
         ImGui::Render();
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
@@ -1341,6 +1370,36 @@ void App::Render() {
             SaveProfileFromWindow();
         } else {
             CloseSaveProfileWindow();
+        }
+    }
+
+    // アップデートのパネルの操作（ダウンロード開始・中止・適用）も、フレームの外で実行する
+    // （適用は自分のプロセスを終了させるため）。
+    if (m_updateWindow.action != 0) {
+        const int action = m_updateWindow.action;
+        m_updateWindow.action = 0;
+        if (action == 1) {
+            m_updater.CancelDownload();
+            CloseUpdateWindow();
+        } else if (action == 2) {
+            if (!m_updater.StartDownload()) {
+                int percent = 0;
+                std::wstring downloadError;
+                m_updater.GetDownloadState(percent, downloadError);
+                m_updateWindow.message = WideToUtf8(
+                    L"更新ファイルをダウンロードできませんでした。\n" + downloadError);
+                m_updateWindow.mode = UpdatePanelMode::DownloadFailed;
+            } else {
+                m_updateWindow.mode = UpdatePanelMode::Available;
+                m_updateWindow.message.clear();
+            }
+        } else if (action == 3) {
+            ApplyDownloadedUpdate();
+            if (!m_running) {
+                // ウィンドウは破棄済み（DestroyWindow した）。このフレームはここで終わり。
+                m_modalFrameDrawn = true;
+                return;
+            }
         }
     }
 
@@ -2153,6 +2212,9 @@ void App::OnCommand(UINT commandId) {
     case kCommandProfileSaveAs:
         ShowSaveProfileWindow();
         break;
+    case kCommandCheckUpdate:
+        StartUpdateCheck(true);
+        break;
     default:
         // 「プロファイル」の保存済み一覧と削除のサブメニュー（番号から名前を引く）
         if (commandId >= kCommandProfileApplyBase) {
@@ -2175,7 +2237,8 @@ void App::OnCommand(UINT commandId) {
 void App::OnKeyDown(WPARAM key) {
     // ImGui のメニューやパネルが開いている間は、キー（矢印・Enter・Esc）は ImGui 側のもの。
     // 裏で Delete や Ctrl+↑ が効いてしまわないようにする。
-    if (m_contextMenuOpen || m_volumeWindow.open || m_sourceProperties.open) {
+    if (m_contextMenuOpen || m_volumeWindow.open || m_sourceProperties.open ||
+        m_updateWindow.open) {
         return;
     }
 
@@ -5608,6 +5671,282 @@ void App::BuildWaitingOverlay() {
     ImGui::TextDisabled("見つかると自動で接続します");
     ImGui::End();
     ImGui::PopStyleVar();
+}
+
+// ---------------------------------------------------------------------------
+// アップデート（GitHub Releases の確認・通知・ワンクリック更新）
+// ---------------------------------------------------------------------------
+
+void App::StartUpdateCheck(bool manual) {
+    // 確認中なら、メニューから頼まれたことを覚えておくだけ（結果は PollUpdater が拾う）。
+    if (m_updater.Status() == AppUpdater::CheckStatus::Checking) {
+        m_manualUpdateCheck = m_manualUpdateCheck || manual;
+        if (manual) {
+            ShowUpdateWindow(UpdatePanelMode::Checking);
+        }
+        return;
+    }
+
+    // すでにダウンロード中・適用待ちなら、確認し直さずにいまのパネルを出す。
+    int percent = 0;
+    std::wstring error;
+    const AppUpdater::DownloadStatus download = m_updater.GetDownloadState(percent, error);
+    if (download == AppUpdater::DownloadStatus::Downloading ||
+        download == AppUpdater::DownloadStatus::Verifying ||
+        download == AppUpdater::DownloadStatus::Ready) {
+        ShowUpdateWindow(UpdatePanelMode::Available);
+        return;
+    }
+
+    m_manualUpdateCheck = manual;
+    if (manual) {
+        ShowUpdateWindow(UpdatePanelMode::Checking);
+    }
+    m_updater.StartCheck();
+}
+
+void App::PollUpdater() {
+    AppUpdater::CheckStatus status = AppUpdater::CheckStatus::Idle;
+    UpdateRelease release;
+    std::wstring error;
+    if (m_updater.TakeCheckResult(status, release, error)) {
+        const bool manual = m_manualUpdateCheck;
+        m_manualUpdateCheck = false;
+        if (status == AppUpdater::CheckStatus::UpdateAvailable) {
+            m_updateWindow.versionLine =
+                "新しいバージョン " + WideToUtf8(release.tagName) + " があります。";
+            m_updateWindow.notesUtf8 = WideToUtf8(ExcerptText(release.notes, 1200));
+            ShowUpdateWindow(UpdatePanelMode::Available);
+        } else if (manual) {
+            // 起動時の自動確認が「最新版」「確認できません」だったときは、何も出さない。
+            if (status == AppUpdater::CheckStatus::UpToDate) {
+                ShowUpdateWindow(UpdatePanelMode::UpToDate);
+            } else {
+                m_updateWindow.message =
+                    WideToUtf8(error.empty() ? L"最新版を確認できませんでした。" : error);
+                ShowUpdateWindow(UpdatePanelMode::CheckFailed);
+            }
+        }
+    }
+
+    // ダウンロードが終わったら、フレームの外で適用する（アプリを終了させるため）。
+    if (m_updateWindow.open && m_updateWindow.mode == UpdatePanelMode::Available) {
+        int percent = 0;
+        std::wstring downloadError;
+        const AppUpdater::DownloadStatus download = m_updater.GetDownloadState(percent, downloadError);
+        if (download == AppUpdater::DownloadStatus::Ready) {
+            m_updateWindow.action = 3;
+        } else if (download == AppUpdater::DownloadStatus::Failed) {
+            m_updateWindow.message = WideToUtf8(
+                L"更新ファイルをダウンロードできませんでした。\n" + downloadError);
+            m_updateWindow.mode = UpdatePanelMode::DownloadFailed;
+        } else if (download == AppUpdater::DownloadStatus::Cancelled) {
+            CloseUpdateWindow();
+        }
+    }
+}
+
+void App::ShowUpdateWindow(UpdatePanelMode mode) {
+    UpdateWindowState& state = m_updateWindow;
+    state.requested = true;
+    state.mode = mode;
+    state.action = 0;
+    state.title = "アップデート##UpdatePanel";
+    if (mode != UpdatePanelMode::Available) {
+        // 新しいバージョンの案内以外では、前のリリースノートを持ち越さない。
+        state.versionLine.clear();
+        state.notesUtf8.clear();
+    }
+}
+
+void App::CloseUpdateWindow() {
+    m_updateWindow = UpdateWindowState{};
+}
+
+void App::BuildUpdatePanel() {
+    UpdateWindowState& state = m_updateWindow;
+
+    if (state.requested) {
+        state.requested = false;
+        state.open = true;
+
+        // メインウィンドウの真ん中に出す
+        const float scaledWidth = 560.0f * m_imguiScale;
+        const float scaledHeight = 440.0f * m_imguiScale;
+        RECT client{};
+        GetClientRect(m_hwnd, &client);
+        const float x = (std::max)(
+            0.0f, (static_cast<float>(client.right - client.left) - scaledWidth) * 0.5f);
+        const float y = (std::max)(
+            0.0f, (static_cast<float>(client.bottom - client.top) - scaledHeight) * 0.5f);
+        ImGui::SetNextWindowPos(ImVec2(x, y), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(scaledWidth, scaledHeight), ImGuiCond_Always);
+    }
+    if (!state.open) {
+        return;
+    }
+
+    int percent = 0;
+    std::wstring downloadError;
+    const AppUpdater::DownloadStatus download = m_updater.GetDownloadState(percent, downloadError);
+    const bool busy = download == AppUpdater::DownloadStatus::Downloading ||
+                      download == AppUpdater::DownloadStatus::Verifying;
+
+    bool open = true;
+    if (ImGui::Begin(
+            state.title.c_str(),
+            &open,
+            ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize)) {
+        const std::string currentVersion = WideToUtf8(CurrentAppVersion());
+        const float buttonHeight = 28.0f * m_imguiScale;
+        const float buttonWidth = 128.0f * m_imguiScale;
+        const float gap = ImGui::GetStyle().ItemSpacing.x;
+        const float footer = buttonHeight + ImGui::GetStyle().ItemSpacing.y * 2.0f;
+
+        switch (state.mode) {
+        case UpdatePanelMode::Checking:
+            ImGui::TextUnformatted("最新版を確認しています...");
+            ImGui::TextDisabled("しばらくお待ちください。");
+            break;
+
+        case UpdatePanelMode::UpToDate:
+            ImGui::Text("最新版です（v%s）。", currentVersion.c_str());
+            ImGui::TextDisabled("GitHub の最新リリースと同じバージョンです。");
+            break;
+
+        case UpdatePanelMode::CheckFailed:
+            ImGui::TextUnformatted("最新版を確認できませんでした。");
+            ImGui::Spacing();
+            ImGui::TextWrapped("%s", state.message.c_str());
+            ImGui::Spacing();
+            ImGui::TextDisabled("インターネットにつながっているかを確かめて、時間をおいてもう一度お試しください。");
+            break;
+
+        case UpdatePanelMode::DownloadFailed:
+            ImGui::TextUnformatted("更新ファイルをダウンロードできませんでした。");
+            ImGui::Spacing();
+            ImGui::TextWrapped("%s", state.message.c_str());
+            break;
+
+        case UpdatePanelMode::Available: {
+            ImGui::TextUnformatted(state.versionLine.c_str());
+            ImGui::TextDisabled("いまのバージョン v%s", currentVersion.c_str());
+            ImGui::Spacing();
+            ImGui::TextDisabled("リリースノート");
+            ImGui::BeginChild(
+                "##releaseNotes",
+                ImVec2(0.0f, -footer - 40.0f * m_imguiScale),
+                ImGuiChildFlags_Borders);
+            ImGui::TextWrapped("%s", state.notesUtf8.c_str());
+            ImGui::EndChild();
+
+            switch (download) {
+            case AppUpdater::DownloadStatus::Downloading: {
+                char overlay[64] = {};
+                if (percent >= 0) {
+                    snprintf(overlay, sizeof(overlay), "%d%%", percent);
+                } else {
+                    snprintf(
+                        overlay,
+                        sizeof(overlay),
+                        "%.1f MB",
+                        static_cast<double>(m_updater.DownloadedBytes()) / (1024.0 * 1024.0));
+                }
+                ImGui::ProgressBar(
+                    percent >= 0 ? static_cast<float>(percent) / 100.0f : 0.0f,
+                    ImVec2(-1.0f, 0.0f),
+                    overlay);
+                ImGui::TextDisabled("ダウンロード中...");
+                break;
+            }
+            case AppUpdater::DownloadStatus::Verifying:
+                ImGui::TextDisabled("ダウンロードしたファイルを検証しています...");
+                break;
+            case AppUpdater::DownloadStatus::Ready:
+                ImGui::TextDisabled("更新を適用して再起動します...");
+                break;
+            default:
+                ImGui::TextDisabled(
+                    "「今すぐ更新」を押すと、ダウンロードして SHA-256 を確かめてから再起動します。");
+                break;
+            }
+            break;
+        }
+        }
+
+        // ボタン（右下に揃える）
+        ImGui::SetCursorPosY(
+            ImGui::GetWindowHeight() - buttonHeight - ImGui::GetStyle().WindowPadding.y);
+        auto alignRight = [&](float width) {
+            const float offset = (std::max)(0.0f, ImGui::GetContentRegionAvail().x - width);
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + offset);
+        };
+
+        if (state.mode == UpdatePanelMode::Available) {
+            if (busy) {
+                alignRight(buttonWidth);
+                if (ImGui::Button("中止", ImVec2(buttonWidth, buttonHeight))) {
+                    state.action = 1;
+                }
+            } else if (download == AppUpdater::DownloadStatus::Ready) {
+                alignRight(buttonWidth);
+                if (ImGui::Button("閉じる", ImVec2(buttonWidth, buttonHeight))) {
+                    state.action = 1;
+                }
+            } else {
+                alignRight(buttonWidth * 2.0f + gap);
+                if (ImGui::Button("あとで", ImVec2(buttonWidth, buttonHeight))) {
+                    state.action = 1;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("今すぐ更新", ImVec2(buttonWidth, buttonHeight))) {
+                    state.action = 2;
+                }
+            }
+        } else if (state.mode == UpdatePanelMode::DownloadFailed) {
+            alignRight(buttonWidth * 2.0f + gap);
+            if (ImGui::Button("閉じる", ImVec2(buttonWidth, buttonHeight))) {
+                state.action = 1;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("もう一度", ImVec2(buttonWidth, buttonHeight))) {
+                state.action = 2;
+            }
+        } else {
+            alignRight(buttonWidth);
+            if (ImGui::Button("閉じる", ImVec2(buttonWidth, buttonHeight))) {
+                state.action = 1;
+            }
+        }
+
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            state.action = 1;
+        }
+    }
+    ImGui::End();
+
+    if (!open) {
+        state.action = 1; // × は閉じる扱い
+    }
+}
+
+void App::ApplyDownloadedUpdate() {
+    std::wstring error;
+    if (!m_updater.LaunchUpdateWorker(error)) {
+        m_updateWindow.message = WideToUtf8(L"更新を開始できませんでした。\n" + error);
+        m_updateWindow.mode = UpdatePanelMode::DownloadFailed;
+        return;
+    }
+
+    // 退避中の音声出力先を元に戻し、いまのレイアウトを保存してから終了する。
+    // （差し替え役は、このプロセスが終わるのを待ってから exe を上書きして起動し直す）
+    SaveSessionLayout();
+    {
+        std::wstring report;
+        m_audioRoute.RestoreAll(report);
+    }
+    m_running = false;
+    DestroyWindow(m_hwnd);
 }
 
 } // namespace mcv
