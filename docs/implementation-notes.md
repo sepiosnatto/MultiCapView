@@ -56,6 +56,12 @@ README から移した、内部実装の詳細メモです。動作の仕組み�
   適用時は「取り込み元が変わったか」を `TargetWindow()` / `DevicePath()` で比べ、変わっていなければ
   キャプチャを開き直さず音声の設定だけを反映します（映像が一瞬止まらない）。変わったときは新しいキャプチャを
   先に開いてから差し替え、失敗したときは元のソースをそのまま残します。
+- **マウスカーソルの表示**: `GraphicsCaptureSession::IsCursorCaptureEnabled` を `CaptureSource` が
+  `std::atomic<bool>` で持ち、開始時の `Start` / `StartMonitor` に `showCursor` として渡します。
+  実行中の切り替え（`SetCursorVisible`）は、セッションのプロパティをその場で書き換えるだけなので、
+  キャプチャを開き直さずに次のフレームから反映されます。`IsCursorCaptureEnabled` を持たない古い OS や、
+  呼び出しで例外が出る環境では、`ApiInformation::IsPropertyPresent` と `try/catch` で黙って諦めます
+  （カーソルを映せないだけで、キャプチャはそのまま動きます）。既定は非表示（従来と同じ）。
 - **全画面（`F11`）**: `WINDOWPLACEMENT` と `GWL_STYLE`、`GetMenu()` のメニューハンドルを覚えて
   `WS_POPUP` ＋ モニターの `rcMonitor` に `SetWindowPos`。戻すときはスタイル・メニュー・
   `SetWindowPlacement` を復元して `DrawMenuBar`。

@@ -22,7 +22,13 @@ public:
     CaptureSource& operator=(CaptureSource const&) = delete;
 
     // 失敗すると winrt::hresult_error を投げる。
-    void Start(wgdd::IDirect3DDevice const& rtDevice, ID3D11Device* d3dDevice, HWND target, std::wstring title);
+    // showCursor … 開始時からマウスカーソルを映像に含めるか（既定は含めない）。
+    void Start(
+        wgdd::IDirect3DDevice const& rtDevice,
+        ID3D11Device* d3dDevice,
+        HWND target,
+        std::wstring title,
+        bool showCursor = false);
     // モニター全体（画面全体）のキャプチャを始める。ウィンドウと同じ仕組み（WGC / D3D11）を
     // そのまま使うので、Recreate やフレームのコピーも共通の道筋で動く。
     // 失敗すると winrt::hresult_error を投げる。
@@ -30,7 +36,8 @@ public:
         wgdd::IDirect3DDevice const& rtDevice,
         ID3D11Device* d3dDevice,
         HMONITOR monitor,
-        std::wstring title);
+        std::wstring title,
+        bool showCursor = false);
     void Stop() override;
 
     HWND TargetWindow() const noexcept override { return m_target; }
@@ -43,6 +50,12 @@ public:
     // キャプチャした映像のアスペクト比（幅 / 高さ）。最初のフレームまではウィンドウサイズから推定。
     float ContentAspect() const override;
 
+    // マウスカーソルを映像に含めるか。実行中でも切り替えられる
+    // （設定できない古い OS では何も起きない）。
+    bool SupportsCursorToggle() const noexcept override { return true; }
+    bool IsCursorVisible() const noexcept override { return m_cursorVisible.load(); }
+    void SetCursorVisible(bool visible) noexcept override;
+
     // 描画スレッドから毎フレーム呼ぶ。最新フレームを内部テクスチャへコピーし、その SRV を返す。
     // まだフレームが来ていなければ nullptr。
     ID3D11ShaderResourceView* AcquireLatest(ID3D11DeviceContext* context, ID3D11Device* device) override;
@@ -52,6 +65,10 @@ private:
     void BeginCaptureItem();
     // キャプチャアイテムを作る前の初期化（Start と StartMonitor で共通）。
     void Prepare(wgdd::IDirect3DDevice const& rtDevice, ID3D11Device* d3dDevice, std::wstring title);
+
+    // いまの m_cursorVisible を GraphicsCaptureSession に反映する。
+    // セッションが無い・古い OS で設定できない・例外が出たときは何もしない。
+    void ApplyCursorSetting() noexcept;
 
     void OnFrameArrived(wgc::Direct3D11CaptureFramePool const& pool, winrt::Windows::Foundation::IInspectable const& args);
     void ProcessFrame(wgc::Direct3D11CaptureFramePool const& pool);
@@ -78,6 +95,8 @@ private:
 
     HWND m_target = nullptr;
     HMONITOR m_monitor = nullptr; // 画面全体のソースのときの対象（ウィンドウのときは nullptr）
+    // マウスカーソルを映像に含めるか。UI スレッドから切り替えるので atomic。
+    std::atomic<bool> m_cursorVisible{ false };
     DWORD m_processId = 0;
     std::wstring m_title;
     winrt::event_token m_frameArrivedToken{};

@@ -66,6 +66,9 @@ struct SavedSource {
     std::wstring audioDeviceId;   // キャプチャデバイスの録音デバイス（DevicePath）
     std::wstring audioDeviceName; // その表示名
 
+    // マウスカーソルを映像に含めるか（ウィンドウ / 画面全体だけ。既定は含めない）
+    bool cursorVisible = false;
+
     // ウィンドウ: 実行ファイル名とタイトル（どちらも見つかったときに自動で再接続する手がかり）
     std::wstring windowExe;
     std::wstring windowTitle;

@@ -1541,7 +1541,7 @@ bool App::CreateWindowSourceItem(SourceItem& item, WindowEntry const& entry, boo
 
     auto source = std::make_unique<CaptureSource>();
     try {
-        source->Start(m_rtDevice, m_renderer.Device(), entry.hwnd, entry.title);
+        source->Start(m_rtDevice, m_renderer.Device(), entry.hwnd, entry.title, item.cursorVisible);
     } catch (winrt::hresult_error const& error) {
         if (!quiet) {
             ShowCaptureError(m_hwnd, entry, error);
@@ -1602,7 +1602,8 @@ bool App::CreateMonitorSourceItem(
             m_rtDevice,
             m_renderer.Device(),
             monitor,
-            monitorName.empty() ? std::wstring(L"画面全体") : monitorName);
+            monitorName.empty() ? std::wstring(L"画面全体") : monitorName,
+            item.cursorVisible);
     } catch (winrt::hresult_error const& error) {
         if (!quiet) {
             ShowMonitorCaptureError(m_hwnd, monitorName, error);
@@ -3714,9 +3715,11 @@ void App::ShowSourceProperties(int index, SourceKind initialKind) {
     SourceKind kind = initialKind;
     TextSettings textSettings;
     bool audioEnabled = false;
+    bool cursorVisible = false;
     if (editing) {
         SourceItem const& item = m_sources[static_cast<size_t>(index)];
         audioEnabled = item.waiting ? item.waitingAudio : item.audioEnabled;
+        cursorVisible = item.cursorVisible;
         kind = SourceItemKind(item);
         if (auto* textSource = dynamic_cast<TextSource*>(item.capture.get())) {
             textSettings = textSource->Settings();
@@ -3727,6 +3730,7 @@ void App::ShowSourceProperties(int index, SourceKind initialKind) {
     }
     m_sourceProperties.kind = kind;
     m_sourceProperties.textSettings = textSettings;
+    m_sourceProperties.cursorVisible = cursorVisible;
     // 画面全体・字幕は音声なし（チェックボックスも出さない）
     m_sourceProperties.audioEnabled =
         audioEnabled && kind != SourceKind::Monitor && kind != SourceKind::Text;
@@ -3852,10 +3856,12 @@ void App::UpdateSourcePropertiesHint() {
     std::wstring hint;
     if (state.kind == SourceKind::Window) {
         hint = L"ウィンドウの音声は、そのアプリの音をそのまま取り込みます。\n"
-               L"「音声を出力する」で鳴らす／止めるを切り替えられます。";
+               L"「音声を出力する」で鳴らす／止めるを切り替えられます。\n"
+               L"「マウスカーソルを表示する」をオンにすると、カーソルも一緒に映ります。";
     } else if (state.kind == SourceKind::Monitor) {
         hint = L"画面全体（モニター全体）をそのまま映します。\n"
-               L"カーソルは映りません。音声はありません（画面全体の音はまだ取り込めません）。";
+               L"「マウスカーソルを表示する」でカーソルも映せます。\n"
+               L"音声はありません（画面全体の音はまだ取り込めません）。";
     } else if (state.kind == SourceKind::Text) {
         hint = L"文字をテクスチャにして、ほかのソースの上に重ねます。\n"
                L"背景色のアルファを 0 にすると、文字と縁取りだけになります。";
@@ -3999,6 +4005,7 @@ bool App::ReadSourceSettings(SourceSettings& settings) const {
     const int targetIndex = state.targetIndex;
     settings.kind = state.kind;
     settings.audioEnabled = state.audioEnabled;
+    settings.cursorVisible = state.cursorVisible;
 
     switch (state.kind) {
     case SourceKind::Window:
@@ -4092,6 +4099,7 @@ bool App::ApplySourceSettings(int index, SourceSettings const& settings) {
             WindowEntry entry;
             entry.hwnd = settings.window;
             entry.title = settings.windowTitle;
+            item.cursorVisible = settings.cursorVisible;
             if (!CreateWindowSourceItem(item, entry)) {
                 return false;
             }
@@ -4108,6 +4116,7 @@ bool App::ApplySourceSettings(int index, SourceSettings const& settings) {
         }
 
         if (settings.kind == SourceKind::Monitor) {
+            item.cursorVisible = settings.cursorVisible;
             if (!CreateMonitorSourceItem(item, settings.monitor, settings.monitorName)) {
                 return false;
             }
@@ -4160,6 +4169,7 @@ bool App::ApplySourceSettings(int index, SourceSettings const& settings) {
             // 新しいウィンドウを先に開いてから差し替える（失敗したら元のソースはそのまま）。
             SourceItem replacement;
             CopySourceLayout(item, replacement);
+            replacement.cursorVisible = settings.cursorVisible;
             WindowEntry entry;
             entry.hwnd = settings.window;
             entry.title = settings.windowTitle;
@@ -4193,6 +4203,7 @@ bool App::ApplySourceSettings(int index, SourceSettings const& settings) {
             // 別のディスプレイを先に開いてから差し替える（失敗したら元のソースはそのまま）。
             SourceItem replacement;
             CopySourceLayout(item, replacement);
+            replacement.cursorVisible = settings.cursorVisible;
             if (!CreateMonitorSourceItem(replacement, settings.monitor, settings.monitorName)) {
                 return false;
             }
@@ -4271,6 +4282,17 @@ bool App::ApplySourceSettings(int index, SourceSettings const& settings) {
         }
     }
 
+    // マウスカーソルの表示（ウィンドウ / 画面全体だけ。実行中でもその場で切り替える）。
+    // 待機中のソースは値だけ覚えておき、繋がったときに Create*SourceItem が反映する。
+    if (settings.kind == SourceKind::Window || settings.kind == SourceKind::Monitor) {
+        if (item.cursorVisible != settings.cursorVisible) {
+            if (auto* captureSource = dynamic_cast<CaptureSource*>(item.capture.get())) {
+                captureSource->SetCursorVisible(settings.cursorVisible);
+            }
+        }
+        item.cursorVisible = settings.cursorVisible;
+    }
+
     // 待機中だったソースを設定し直して繋がったら、待機を終える。
     if (item.capture) {
         item.waiting = false;
@@ -4304,13 +4326,13 @@ void App::BuildSourcePropertiesPanel() {
 
     // 種別によってパネルの大きさを変える（字幕は項目が多いので大きめ）。
     float panelWidth = 540.0f;
-    float panelHeight = 340.0f;
+    float panelHeight = 370.0f;
     if (state.kind == SourceKind::Text) {
         panelWidth = 580.0f;
         panelHeight = 520.0f;
     } else if (state.kind == SourceKind::Monitor) {
         panelWidth = 540.0f;
-        panelHeight = 330.0f;
+        panelHeight = 360.0f;
     }
     if (state.resizeRequested) {
         state.resizeRequested = false;
@@ -4396,6 +4418,12 @@ void App::BuildSourcePropertiesPanel() {
                 ImGui::EndCombo();
             }
             ImGui::PopItemWidth();
+
+            // マウスカーソルを映像に含めるか（ウィンドウと画面全体で切り替えられる）。
+            if (state.kind == SourceKind::Window || state.kind == SourceKind::Monitor) {
+                ImGui::Spacing();
+                ImGui::Checkbox("マウスカーソルを表示する", &state.cursorVisible);
+            }
 
             if (state.kind == SourceKind::Monitor) {
                 ImGui::Spacing();
@@ -4880,6 +4908,7 @@ SavedLayout App::CaptureLayout() const {
         saved.audioVolume = item.audioVolume;
         saved.audioDeviceId = item.audioDeviceId;
         saved.audioDeviceName = item.audioDeviceName;
+        saved.cursorVisible = item.cursorVisible;
 
         switch (saved.kind) {
         case SavedKind::Window:
@@ -4978,6 +5007,7 @@ bool App::ApplyLayout(SavedLayout const& layout, bool quiet) {
         item.audioVolume = std::clamp(saved.audioVolume, 0.0f, 1.0f);
         item.audioDeviceId = saved.audioDeviceId;
         item.audioDeviceName = saved.audioDeviceName;
+        item.cursorVisible = saved.cursorVisible;
 
         // 復元の手がかり
         item.restoreKind = saved.kind;

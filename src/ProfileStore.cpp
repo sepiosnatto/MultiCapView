@@ -394,6 +394,7 @@ void WriteSource(Writer& writer, std::string const& prefix, SavedSource const& s
     case SavedKind::Window:
         writer.Wide(prefix + ".window.exe", source.windowExe);
         writer.Wide(prefix + ".window.title", source.windowTitle);
+        writer.Bool(prefix + ".cursor", source.cursorVisible);
         break;
     case SavedKind::CaptureDevice:
         writer.Wide(prefix + ".device.path", source.devicePath);
@@ -402,6 +403,7 @@ void WriteSource(Writer& writer, std::string const& prefix, SavedSource const& s
     case SavedKind::Monitor:
         writer.Wide(prefix + ".monitor.device", source.monitorDevice);
         writer.Int(prefix + ".monitor.index", source.monitorIndex);
+        writer.Bool(prefix + ".cursor", source.cursorVisible);
         break;
     case SavedKind::Text:
         WriteText(writer, prefix + ".text", source.text);
@@ -437,6 +439,7 @@ SavedSource ReadSource(KeyValueMap const& map, std::string const& prefix) {
     case SavedKind::Window:
         source.windowExe = map.GetWide(prefix + ".window.exe");
         source.windowTitle = map.GetWide(prefix + ".window.title");
+        source.cursorVisible = map.GetBool(prefix + ".cursor", false);
         break;
     case SavedKind::CaptureDevice:
         source.devicePath = map.GetWide(prefix + ".device.path");
@@ -445,6 +448,7 @@ SavedSource ReadSource(KeyValueMap const& map, std::string const& prefix) {
     case SavedKind::Monitor:
         source.monitorDevice = map.GetWide(prefix + ".monitor.device");
         source.monitorIndex = map.GetInt(prefix + ".monitor.index", -1);
+        source.cursorVisible = map.GetBool(prefix + ".cursor", false);
         break;
     case SavedKind::Text:
         source.text = ReadText(map, prefix + ".text", source.text);

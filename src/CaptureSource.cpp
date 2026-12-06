@@ -104,12 +104,14 @@ void CaptureSource::Start(
     wgdd::IDirect3DDevice const& rtDevice,
     ID3D11Device* d3dDevice,
     HWND target,
-    std::wstring title) {
+    std::wstring title,
+    bool showCursor) {
     if (!rtDevice || !d3dDevice || !target) {
         throw hresult_error(E_INVALIDARG, L"キャプチャの初期化引数が不正です。");
     }
 
     Prepare(rtDevice, d3dDevice, std::move(title));
+    m_cursorVisible.store(showCursor);
     m_target = target;
     GetWindowThreadProcessId(target, &m_processId);
 
@@ -127,12 +129,14 @@ void CaptureSource::StartMonitor(
     wgdd::IDirect3DDevice const& rtDevice,
     ID3D11Device* d3dDevice,
     HMONITOR monitor,
-    std::wstring title) {
+    std::wstring title,
+    bool showCursor) {
     if (!rtDevice || !d3dDevice || monitor == nullptr) {
         throw hresult_error(E_INVALIDARG, L"画面全体キャプチャの初期化引数が不正です。");
     }
 
     Prepare(rtDevice, d3dDevice, std::move(title));
+    m_cursorVisible.store(showCursor);
     m_monitor = monitor;
 
     // HMONITOR から GraphicsCaptureItem を作る（モニター全体のキャプチャ）。
@@ -167,11 +171,8 @@ void CaptureSource::BeginCaptureItem() {
 
     m_session = m_framePool.CreateCaptureSession(m_item);
 
-    // カーソルは映さない（設定できない古い OS では無視する）
-    try {
-        m_session.IsCursorCaptureEnabled(false);
-    } catch (...) {
-    }
+    // カーソルを映すかどうか（設定できない古い OS では無視する）
+    ApplyCursorSetting();
 
     // Windows 11 22H2 以降はキャプチャ枠（黄色い枠）を消せる。
     // 使えない OS / アクセスが許可されていない場合は例外を無視して枠付きのまま続ける。
@@ -192,6 +193,28 @@ void CaptureSource::BeginCaptureItem() {
     DebugLog(L"Start: title=\"%s\" pool=%dx%d", m_title.c_str(), itemSize.Width, itemSize.Height);
 
     m_session.StartCapture();
+}
+
+void CaptureSource::SetCursorVisible(bool visible) noexcept {
+    m_cursorVisible.store(visible);
+    ApplyCursorSetting();
+}
+
+void CaptureSource::ApplyCursorSetting() noexcept {
+    if (!m_session) {
+        return; // まだ開始していない（Start の中で呼ばれる）
+    }
+
+    // IsCursorCaptureEnabled を持たない古い Windows 10 では、プロパティを呼ばずに諦める。
+    // プロパティがあっても例外になることがあるので、どちらも握りつぶして従来どおりにする。
+    try {
+        if (!winrt::Windows::Foundation::Metadata::ApiInformation::IsPropertyPresent(
+                L"Windows.Graphics.Capture.GraphicsCaptureSession", L"IsCursorCaptureEnabled")) {
+            return;
+        }
+        m_session.IsCursorCaptureEnabled(m_cursorVisible.load());
+    } catch (...) {
+    }
 }
 
 void CaptureSource::Stop() {

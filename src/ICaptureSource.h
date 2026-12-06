@@ -41,6 +41,13 @@ public:
     // true のソース（字幕）は、Renderer が ONE / INV_SRC_ALPHA のブレンドで重ねる。
     virtual bool HasAlpha() const noexcept { return false; }
 
+    // マウスカーソルの表示 / 非表示を切り替えられるソースか（ウィンドウ・画面全体だけ true）。
+    // 対応しないソースは既定のまま（何もしない）。
+    virtual bool SupportsCursorToggle() const noexcept { return false; }
+    virtual bool IsCursorVisible() const noexcept { return false; }
+    // 実行中でも切り替えられる（次のフレームから反映される）。
+    virtual void SetCursorVisible(bool /*visible*/) noexcept {}
+
     // 描画スレッドから毎フレーム呼ぶ。最新フレームを内部テクスチャへコピーし、その SRV を返す。
     // まだフレームが来ていなければ nullptr。
     virtual ID3D11ShaderResourceView* AcquireLatest(ID3D11DeviceContext* context, ID3D11Device* device) = 0;

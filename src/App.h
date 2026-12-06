@@ -87,6 +87,10 @@ private:
         // （逃がしたときだけ、音声 OFF / 削除で元に戻す）
         bool audioOutputRouted = false;
 
+        // マウスカーソルを映像に含めるか（ウィンドウ / 画面全体のソースだけ。既定は含めない）。
+        // 待機中でもこの値を保ち、接続したときに反映する。
+        bool cursorVisible = false;
+
         // --- 復元用の「このソースは何を映していたか」 ---
         // 待機中のソースは capture が空でも、これだけを頼りに相手を見つけて繋ぎ直す。
         SavedKind restoreKind = SavedKind::Window;
@@ -192,6 +196,8 @@ private:
         bool audioEnabled = false;
         std::wstring audioDeviceId;
         std::wstring audioDeviceName;
+        // マウスカーソルを映像に含めるか（ウィンドウ / 画面全体だけ）
+        bool cursorVisible = false;
     };
 
     struct SourcePropertiesWindow {
@@ -206,6 +212,7 @@ private:
         int targetIndex = -1;                 // 対象の選択行（windows / devices / monitors への添え字）
         int audioIndex = 0;                   // 音声の選択行（0 = なし／固定表示、1〜 = audioDevices の添え字 + 1）
         bool audioEnabled = false;            // 「音声を出力する」チェック
+        bool cursorVisible = false;           // 「マウスカーソルを表示する」チェック（ウィンドウ / 画面全体）
         bool resizeRequested = false;         // 種別でパネルの大きさが変わるときに次のフレームで適用
 
         std::string title;    // パネルのタイトル（UTF-8、「##SourceProperties」を含む）
