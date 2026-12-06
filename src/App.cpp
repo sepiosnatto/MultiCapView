@@ -335,6 +335,59 @@ std::wstring EscapeMenuText(std::wstring const& text) {
     return escaped;
 }
 
+// 保存した手がかり（実行ファイル名＋タイトル → 実行ファイル名 → タイトル）に合う
+// ウィンドウの行を探す。見つからなければ -1。
+int FindWindowRowFor(
+    std::vector<WindowEntry> const& windows,
+    std::wstring const& exe,
+    std::wstring const& title) {
+    int exact = -1;
+    int byExe = -1;
+    int byTitle = -1;
+    for (int i = 0; i < static_cast<int>(windows.size()); ++i) {
+        WindowEntry const& entry = windows[static_cast<size_t>(i)];
+        if (!exe.empty() && SameTextNoCase(entry.processName, exe)) {
+            if (byExe < 0) {
+                byExe = i;
+            }
+            if (!title.empty() && SameTextNoCase(entry.title, title)) {
+                exact = i;
+                break;
+            }
+        } else if (exe.empty() && !title.empty() && SameTextNoCase(entry.title, title)) {
+            if (byTitle < 0) {
+                byTitle = i;
+            }
+        }
+    }
+    if (exact >= 0) {
+        return exact;
+    }
+    return (byExe >= 0) ? byExe : byTitle;
+}
+
+// 保存した手がかり（DevicePath → 表示名）に合うキャプチャデバイスの行を探す。
+int FindDeviceRowFor(
+    std::vector<VideoDeviceEntry> const& devices,
+    std::wstring const& devicePath,
+    std::wstring const& friendlyName) {
+    if (!devicePath.empty()) {
+        for (int i = 0; i < static_cast<int>(devices.size()); ++i) {
+            if (devices[static_cast<size_t>(i)].devicePath == devicePath) {
+                return i;
+            }
+        }
+    }
+    if (!friendlyName.empty()) {
+        for (int i = 0; i < static_cast<int>(devices.size()); ++i) {
+            if (SameTextNoCase(devices[static_cast<size_t>(i)].friendlyName, friendlyName)) {
+                return i;
+            }
+        }
+    }
+    return -1;
+}
+
 // 種別として音声を出せるか（ウィンドウとキャプチャデバイスだけ。画面全体・字幕は音声なし）。
 bool KindSupportsAudio(SavedKind kind) {
     return kind == SavedKind::Window || kind == SavedKind::CaptureDevice;
@@ -3762,16 +3815,25 @@ void App::UpdateSourcePropertiesState() {
 
     PopulateSourcePropertiesTargets();
 
-    // 選ぶ行: 編集ならそのソースの今の対象、なければ先頭。
+    // 選ぶ行: 編集ならそのソースの今の対象（待機中なら覚えておいた手がかり）に合わせる。
+    // 新規のときだけ先頭を選んでおく（編集で見つからないときは、勝手に別の対象へ
+    // 切り替えないよう未選択のままにする。OK を押すと「取り込み対象をお選びください」になる）。
+    const bool editing =
+        state.sourceIndex >= 0 && static_cast<size_t>(state.sourceIndex) < m_sources.size();
+    SourceItem const* editedItem = editing ? &m_sources[static_cast<size_t>(state.sourceIndex)] : nullptr;
+
     int row = -1;
     switch (state.kind) {
     case SourceKind::Window: {
         HWND wanted = nullptr;
-        if (state.sourceIndex >= 0 && static_cast<size_t>(state.sourceIndex) < m_sources.size()) {
-            if (auto* windowSource =
-                    dynamic_cast<CaptureSource*>(m_sources[static_cast<size_t>(state.sourceIndex)].capture.get())) {
+        std::wstring wantedExe;
+        std::wstring wantedTitle;
+        if (editedItem) {
+            if (auto* windowSource = dynamic_cast<CaptureSource*>(editedItem->capture.get())) {
                 wanted = windowSource->TargetWindow();
             }
+            wantedExe = editedItem->restoreWindowExe;
+            wantedTitle = editedItem->restoreWindowTitle;
         }
         if (wanted != nullptr) {
             for (size_t i = 0; i < state.windows.size(); ++i) {
@@ -3781,39 +3843,42 @@ void App::UpdateSourcePropertiesState() {
                 }
             }
         }
-        if (row < 0 && !state.windows.empty()) {
+        if (row < 0) {
+            row = FindWindowRowFor(state.windows, wantedExe, wantedTitle);
+        }
+        if (row < 0 && !editing && !state.windows.empty()) {
             row = 0;
         }
         break;
     }
     case SourceKind::CaptureDevice: {
-        std::wstring wanted;
-        if (state.sourceIndex >= 0 && static_cast<size_t>(state.sourceIndex) < m_sources.size()) {
-            if (auto* deviceSource = dynamic_cast<VideoDeviceSource*>(
-                    m_sources[static_cast<size_t>(state.sourceIndex)].capture.get())) {
-                wanted = deviceSource->DevicePath();
+        std::wstring wantedPath;
+        std::wstring wantedName;
+        if (editedItem) {
+            if (auto* deviceSource = dynamic_cast<VideoDeviceSource*>(editedItem->capture.get())) {
+                wantedPath = deviceSource->DevicePath();
             }
-        }
-        if (!wanted.empty()) {
-            for (size_t i = 0; i < state.devices.size(); ++i) {
-                if (state.devices[i].devicePath == wanted) {
-                    row = static_cast<int>(i);
-                    break;
-                }
+            if (wantedPath.empty()) {
+                wantedPath = editedItem->restoreDevicePath;
             }
+            wantedName = editedItem->restoreDeviceName;
         }
-        if (row < 0 && !state.devices.empty()) {
+        row = FindDeviceRowFor(state.devices, wantedPath, wantedName);
+        if (row < 0 && !editing && !state.devices.empty()) {
             row = 0;
         }
         break;
     }
     case SourceKind::Monitor: {
         HMONITOR wanted = nullptr;
-        if (state.sourceIndex >= 0 && static_cast<size_t>(state.sourceIndex) < m_sources.size()) {
-            if (auto* monitorSource = dynamic_cast<CaptureSource*>(
-                    m_sources[static_cast<size_t>(state.sourceIndex)].capture.get())) {
+        std::wstring wantedDevice;
+        int wantedIndex = -1;
+        if (editedItem) {
+            if (auto* monitorSource = dynamic_cast<CaptureSource*>(editedItem->capture.get())) {
                 wanted = monitorSource->TargetMonitor();
             }
+            wantedDevice = editedItem->restoreMonitorDevice;
+            wantedIndex = editedItem->restoreMonitorIndex;
         }
         if (wanted != nullptr) {
             for (size_t i = 0; i < state.monitors.size(); ++i) {
@@ -3823,7 +3888,19 @@ void App::UpdateSourcePropertiesState() {
                 }
             }
         }
-        if (row < 0 && !state.monitors.empty()) {
+        if (row < 0 && !wantedDevice.empty()) {
+            for (size_t i = 0; i < state.monitors.size(); ++i) {
+                if (state.monitors[i].deviceName == wantedDevice) {
+                    row = static_cast<int>(i);
+                    break;
+                }
+            }
+        }
+        if (row < 0 && wantedIndex >= 0 &&
+            static_cast<size_t>(wantedIndex) < state.monitors.size()) {
+            row = wantedIndex;
+        }
+        if (row < 0 && !editing && !state.monitors.empty()) {
             row = 0;
         }
         break;
@@ -5371,24 +5448,11 @@ bool App::TryStartSource(SourceItem& item) {
         }
         bool found = false;
         VideoDeviceEntry matched;
-        if (!item.restoreDevicePath.empty()) {
-            for (VideoDeviceEntry const& entry : devices) {
-                if (entry.devicePath == item.restoreDevicePath) {
-                    matched = entry;
-                    found = true;
-                    break;
-                }
-            }
-        }
-        if (!found && !item.restoreDeviceName.empty()) {
-            // DevicePath は USB のポートで変わるので、ダメなら表示名で探す。
-            for (VideoDeviceEntry const& entry : devices) {
-                if (SameTextNoCase(entry.friendlyName, item.restoreDeviceName)) {
-                    matched = entry;
-                    found = true;
-                    break;
-                }
-            }
+        const int deviceRow =
+            FindDeviceRowFor(devices, item.restoreDevicePath, item.restoreDeviceName);
+        if (deviceRow >= 0) {
+            matched = devices[static_cast<size_t>(deviceRow)];
+            found = true;
         }
         if (!found) {
             return false;
@@ -5420,30 +5484,7 @@ bool App::TryStartSource(SourceItem& item) {
         const std::vector<WindowEntry> windows = EnumerateCapturableWindows(m_hwnd);
 
         // まず「実行ファイル名＋タイトル」で一致するもの、無ければ「実行ファイル名」で探す。
-        int exact = -1;
-        int byExe = -1;
-        for (int i = 0; i < static_cast<int>(windows.size()); ++i) {
-            WindowEntry const& entry = windows[static_cast<size_t>(i)];
-            if (!item.restoreWindowExe.empty()) {
-                if (!SameTextNoCase(entry.processName, item.restoreWindowExe)) {
-                    continue;
-                }
-                if (byExe < 0) {
-                    byExe = i;
-                }
-                if (!item.restoreWindowTitle.empty() &&
-                    SameTextNoCase(entry.title, item.restoreWindowTitle)) {
-                    exact = i;
-                    break;
-                }
-            } else if (!item.restoreWindowTitle.empty() &&
-                       SameTextNoCase(entry.title, item.restoreWindowTitle)) {
-                exact = i;
-                break;
-            }
-        }
-
-        const int chosen = (exact >= 0) ? exact : byExe;
+        const int chosen = FindWindowRowFor(windows, item.restoreWindowExe, item.restoreWindowTitle);
         if (chosen < 0) {
             return false;
         }
