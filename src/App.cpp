@@ -633,7 +633,15 @@ LRESULT App::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     bool imguiWantsMouse = false;
     bool imguiWantsKeyboard = false;
     if (m_imguiReady) {
-        ImGui_ImplWin32_WndProcHandler(hwnd, message, wParam, lParam);
+        // 0 以外が返ったら、そのメッセージは ImGui 側で処理済み（WM_IME_COMPOSITION の
+        // 確定文字列は ImGui が内部で DefWindowProcW に渡している）。ここで打ち切らないと
+        // 末尾の DefWindowProcW でもう一度処理され、日本語 IME の確定文字が2回入る。
+        // ただし WM_SETCURSOR だけは、このあとのキャンバス側のカーソル処理（トリミングの
+        // サイズカーソルなど）に流したいので、打ち切らずに続ける。
+        const LRESULT imguiResult = ImGui_ImplWin32_WndProcHandler(hwnd, message, wParam, lParam);
+        if (imguiResult != 0 && message != WM_SETCURSOR) {
+            return 1;
+        }
         const ImGuiIO& io = ImGui::GetIO();
         imguiWantsMouse = io.WantCaptureMouse;
         imguiWantsKeyboard = io.WantCaptureKeyboard;
