@@ -124,6 +124,10 @@ std::wstring Truncate(std::wstring const& text, size_t maxLength) {
 
 } // namespace
 
+std::wstring ProcessImageName(DWORD processId) {
+    return GetProcessName(processId);
+}
+
 std::vector<WindowEntry> EnumerateCapturableWindows(HWND exclude) {
     std::vector<WindowEntry> windows;
     EnumContext context;

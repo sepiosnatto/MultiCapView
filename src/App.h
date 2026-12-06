@@ -9,6 +9,7 @@
 #include "WindowPicker.h"
 #include "VideoDeviceSource.h"
 #include "MonitorList.h"
+#include "ProfileStore.h"
 #include "TextSource.h"
 
 namespace mcv {
@@ -85,6 +86,23 @@ private:
         // （逃がしたときだけ、音声 OFF / 削除で元に戻す）
         bool audioOutputRouted = false;
 
+        // --- 復元用の「このソースは何を映していたか」 ---
+        // 待機中のソースは capture が空でも、これだけを頼りに相手を見つけて繋ぎ直す。
+        SavedKind restoreKind = SavedKind::Window;
+        std::wstring restoreWindowExe;   // ウィンドウ: 実行ファイル名（例: notepad.exe）
+        std::wstring restoreWindowTitle; // ウィンドウ: タイトル
+        std::wstring restoreDevicePath;  // キャプチャデバイス: DevicePath
+        std::wstring restoreDeviceName;  // キャプチャデバイス: 表示名
+        std::wstring restoreMonitorDevice; // 画面全体: モニターのデバイス名（\\.\DISPLAY1）
+        int restoreMonitorIndex = -1;      // 画面全体: 見つからなかったとき用の並び順
+        TextSettings restoreText;          // 字幕: すべての設定
+
+        // 対象（ウィンドウ / キャプチャデバイス / モニター）が見つからず、自動接続を待っているか。
+        // true の間は capture が空で、位置・トリミング・音声の設定だけを持つ。
+        bool waiting = false;
+        // 待機中に復帰させる音声の状態（待機に入る前の audioEnabled）。
+        bool waitingAudio = false;
+
         float CropWidth() const noexcept { return cropRight - cropLeft; }
         float CropHeight() const noexcept { return cropBottom - cropTop; }
         bool HasCrop() const noexcept {
@@ -132,16 +150,22 @@ private:
     // 位置・サイズ・トリミング・音量を別の SourceItem へ引き継ぐ（差し替え用）。
     static void CopySourceLayout(SourceItem const& from, SourceItem& to);
 
-    // ソースの生成（キャプチャ開始まで）。失敗したらエラーを出して false を返す。
-    bool CreateWindowSourceItem(SourceItem& item, WindowEntry const& entry);
-    bool CreateMonitorSourceItem(SourceItem& item, HMONITOR monitor, std::wstring const& monitorName);
-    bool CreateTextSourceItem(SourceItem& item, TextSettings const& settings);
+    // ソースの生成（キャプチャ開始まで）。失敗したら理由を出して false を返す。
+    // quiet が true のときはダイアログを出さない（復元・自動再接続のとき）。
+    bool CreateWindowSourceItem(SourceItem& item, WindowEntry const& entry, bool quiet = false);
+    bool CreateMonitorSourceItem(
+        SourceItem& item,
+        HMONITOR monitor,
+        std::wstring const& monitorName,
+        bool quiet = false);
+    bool CreateTextSourceItem(SourceItem& item, TextSettings const& settings, bool quiet = false);
     bool CreateDeviceSourceItem(
         SourceItem& item,
         VideoDeviceEntry const& entry,
         std::wstring const& audioDeviceId,
         std::wstring const& audioDeviceName,
-        bool audioEnabled);
+        bool audioEnabled,
+        bool quiet = false);
 
     // そのソースが音声を出せるか（ウィンドウ／キャプチャデバイスのみ。画面全体・字幕は音声なし）。
     static bool SourceSupportsAudio(SourceItem const& item);
@@ -236,7 +260,7 @@ private:
 
     // 音声
     void ToggleSourceAudio(int index);
-    void StartSourceAudio(int index);
+    void StartSourceAudio(int index, bool quiet = false);
     void SetSourceAudioDevice(int index, std::wstring deviceId, std::wstring deviceName);
 
     // 二重音防止: ウィンドウのソースの音声を ON にしたとき、そのアプリの Windows の出力先を
@@ -304,6 +328,59 @@ private:
     void UpdateTitle();
     void AdjustSelectionAfterRemoval(size_t removedIndex);
 
+    // ------------------------------------------------------------------
+    // レイアウトの保存・復元（前回の状態と、名前付きプロファイル）
+    // ------------------------------------------------------------------
+    // いまの状態を SavedLayout にする（終了時の自動保存とプロファイルの保存で使う）。
+    SavedLayout CaptureLayout() const;
+    // 保存したレイアウトを適用する（いまのソースはすべて作り直す）。
+    // quiet … 復元で見つからなかったときにダイアログを出さない（待機状態にするだけ）。
+    bool ApplyLayout(SavedLayout const& layout, bool quiet);
+    // 終了時に「前回のレイアウト」として保存する（1 回だけ）。
+    void SaveSessionLayout();
+    // 起動時に前回のレイアウトを復元する（OnCreate の最後）。
+    void RestoreSessionLayout();
+    // ウィンドウの位置・サイズ・最大化を保存内容に合わせる（ShowWindow のあと）。
+    void ApplySavedWindowGeometry();
+    // 保存したプロファイルをすぐに適用する（メニューの一覧から選んだとき）。
+    void ApplyProfile(std::wstring const& name);
+    // 「名前を付けて保存」の入力パネル（ImGui）。開く要求だけ立てて、描画フレームで出す。
+    struct SaveProfileWindow {
+        bool open = false;
+        bool requested = false;
+        char nameBuffer[256] = {};
+        std::string title;
+        std::string message; // 名前が空だったときなどの案内
+        int action = 0;      // 0: なし, 1: 保存, 2: キャンセル
+    };
+    void ShowSaveProfileWindow();
+    void CloseSaveProfileWindow();
+    void BuildSaveProfilePanel();
+    // 入力パネルの「保存」を実行する（Render の最後）。
+    void SaveProfileFromWindow();
+    // メニューの「プロファイル」を開くたびに作り直す（保存した一覧を並べる）。
+    void RebuildProfileMenu(HMENU menu);
+    // プロファイル名を引数にしたメニューのコマンド（1500 番台）。
+    void HandleProfileMenuCommand(UINT commandId);
+
+    // ------------------------------------------------------------------
+    // 未起動ウィンドウ・未接続デバイスの待機と自動再接続
+    // ------------------------------------------------------------------
+    // 待機中のソースがあれば 1.5〜2 秒のタイマーを動かす（無くなったら止める）。
+    void UpdateWaitingTimer();
+    // タイマーから呼ぶ。待機中のソースの相手を探して、見つかったら繋ぎ直す。
+    void CheckWaitingSources();
+    // 1 つの待機中ソースを繋ぎ直す。成功したら true。
+    bool ReconnectWaitingSource(size_t index);
+    // item の復元情報から相手を探してキャプチャを開始する（ダイアログは出さない）。
+    bool TryStartSource(SourceItem& item);
+    // 取り込みが止まったソースを、設定を保ったまま待機状態にする。
+    void MoveSourceToWaiting(size_t index);
+    // 待機中のソースに、ホバー時に「待機中」の札を出す。
+    void BuildWaitingOverlay();
+    // メニュー・タイトルに出すソースの名前。
+    static std::wstring SourceDisplayName(SourceItem const& item);
+
     // スケーリングの補間モード
     void SetScaleMode(ScaleMode mode);
     void UpdateScaleMenuChecks();
@@ -334,6 +411,7 @@ private:
     int m_hoverIndex = -1;
     int m_selectedIndex = -1;
     bool m_running = true;
+    bool m_initialized = false; // 起動の準備（D3D・音声・前回の復元）が済んだか
     bool m_trackingMouseLeave = false;
 
     // モーダルループ（Win32 メニュー操作中・ウィンドウの移動／リサイズ中）は
@@ -363,6 +441,18 @@ private:
     // （SetMenu で外したメニューは OS が自動で破棄しないため、OnDestroy で破棄する）。
     HMENU m_menuBar = nullptr;
     bool m_menuBarVisible = true;
+    // メニューバー「プロファイル」。開くたびに中身（保存した一覧）を作り直す。
+    HMENU m_profileMenu = nullptr;
+    // 一覧に並べたプロファイル名（メニューのコマンド ID と順番で対応する）。
+    std::vector<std::wstring> m_profileMenuNames;
+
+    // レイアウトの保存・復元（前回の状態・名前付きプロファイル）
+    ProfileStore m_profiles;
+    std::wstring m_currentProfileName; // いま適用しているプロファイル（タイトルと初期名に使う）
+    bool m_sessionSaved = false;       // 終了時の自動保存を済ませたか
+    SaveProfileWindow m_saveProfileWindow;
+    // 待機中ソースの自動再接続用タイマーが動いているか
+    bool m_waitingTimer = false;
 
     // ソースの音量パネル（開いていなければ open が false）
     VolumeWindow m_volumeWindow;

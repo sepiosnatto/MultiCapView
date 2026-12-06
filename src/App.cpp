@@ -41,6 +41,7 @@ constexpr UINT kCommandSourceFront = 1108;  // 「順序 → 最前面へ」
 constexpr UINT kCommandSourceUp = 1109;     // 「順序 → 一つ上へ」
 constexpr UINT kCommandSourceDown = 1110;   // 「順序 → 一つ下へ」
 constexpr UINT kCommandSourceBack = 1111;   // 「順序 → 最背面へ」
+constexpr UINT kCommandSourceReconnect = 1112; // 「再接続を試す」（待機中のみ）
 // 表示メニュー
 constexpr UINT kCommandWindowFullscreen = 1301;
 constexpr UINT kCommandMenuBarVisible = 1302; // 「メニューバーを表示」（トグル）
@@ -57,11 +58,23 @@ constexpr UINT kCommandScaleBicubic = 1203;
 constexpr UINT kCommandScaleLanczos3 = 1204;
 constexpr UINT kCommandScaleNisSharpen = 1205;
 
+// メニューバー「プロファイル」
+constexpr UINT kCommandProfileSaveAs = 1500;     // 「名前を付けて保存...」
+constexpr UINT kCommandProfileApplyBase = 1510;  // ここから保存済みプロファイル（クリックで切り替え）
+constexpr UINT kCommandProfileDeleteBase = 1540; // ここから「プロファイルを削除」のサブメニュー
+// 一覧に並べる上限（コマンド ID が重ならない範囲に収める）
+constexpr size_t kMaxProfileMenuItems = 30;
+
 // モーダルループ（メニュー操作中・ウィンドウの移動／リサイズ中）の描画用タイマー。
 // その間はメインループの Render() が回らないので、タイマーで描き続けて映像を止めない。
 constexpr UINT_PTR kModalRenderTimerId = 1;
 // USER_TIMER_MINIMUM（10ms）以上にする（それより短い値は OS が切り上げる）。
 constexpr UINT kModalRenderIntervalMs = 16;
+
+// 待機中のソース（未起動ウィンドウ・未接続デバイス）を探し直すタイマー。
+// メニュー操作やドラッグの邪魔をしないよう、1.75 秒に 1 回だけ軽く見回す。
+constexpr UINT_PTR kWaitingTimerId = 2;
+constexpr UINT kWaitingIntervalMs = 1750;
 
 // Render() の再入防止用。フレームの途中で WM_SIZE / WM_PAINT / WM_TIMER が配送されて
 // Render() が入れ子で呼ばれることがあるため、内側の呼び出しは即 return する。
@@ -296,6 +309,119 @@ std::wstring LowercaseCopy(std::wstring const& text) {
     return lowered;
 }
 
+// 大文字・小文字を無視して同じ文字列か（ウィンドウの実行ファイル名・タイトルの照合に使う）。
+bool SameTextNoCase(std::wstring const& left, std::wstring const& right) {
+    if (left.empty() || right.empty()) {
+        return false;
+    }
+    return LowercaseCopy(left) == LowercaseCopy(right);
+}
+
+// Win32 のメニューに出す文字列のエスケープ（& はアクセラレータ記号なので二重にする）。
+std::wstring EscapeMenuText(std::wstring const& text) {
+    std::wstring escaped;
+    escaped.reserve(text.size() + 8);
+    for (wchar_t ch : text) {
+        if (ch == L'&') {
+            escaped.append(L"&&");
+        } else if (ch == L'\t' || ch == L'\r' || ch == L'\n') {
+            escaped.push_back(L' ');
+        } else {
+            escaped.push_back(ch);
+        }
+    }
+    return escaped;
+}
+
+// 種別として音声を出せるか（ウィンドウとキャプチャデバイスだけ。画面全体・字幕は音声なし）。
+bool KindSupportsAudio(SavedKind kind) {
+    return kind == SavedKind::Window || kind == SavedKind::CaptureDevice;
+}
+
+// 前後の空白（全角スペースも）を落とした名前。
+std::wstring TrimmedName(std::wstring const& name) {
+    size_t begin = 0;
+    size_t end = name.size();
+    auto isSpace = [](wchar_t ch) {
+        return ch == L' ' || ch == L'\t' || ch == L'\r' || ch == L'\n' || ch == L'\u3000';
+    };
+    while (begin < end && isSpace(name[begin])) {
+        ++begin;
+    }
+    while (end > begin && isSpace(name[end - 1])) {
+        --end;
+    }
+    return name.substr(begin, end - begin);
+}
+
+// 補間モードと保存用の数値（0〜4）の行き来。
+int ScaleModeToInt(ScaleMode mode) {
+    switch (mode) {
+    case ScaleMode::NearestNeighbor:
+        return 0;
+    case ScaleMode::Bicubic:
+        return 2;
+    case ScaleMode::Lanczos3:
+        return 3;
+    case ScaleMode::NisSharpen:
+        return 4;
+    case ScaleMode::Bilinear:
+    default:
+        return 1;
+    }
+}
+
+ScaleMode ScaleModeFromInt(int value) {
+    switch (value) {
+    case 0:
+        return ScaleMode::NearestNeighbor;
+    case 2:
+        return ScaleMode::Bicubic;
+    case 3:
+        return ScaleMode::Lanczos3;
+    case 4:
+        return ScaleMode::NisSharpen;
+    case 1:
+    default:
+        return ScaleMode::Bilinear;
+    }
+}
+
+// 字幕の設定を、保存用の素のデータへ / から変換する。
+SavedText ToSavedText(TextSettings const& text) {
+    SavedText saved;
+    saved.text = text.text;
+    saved.fontFamily = text.fontFamily;
+    saved.fontSize = text.fontSize;
+    saved.bold = text.bold;
+    saved.italic = text.italic;
+    saved.alignment = text.alignment;
+    for (int i = 0; i < 4; ++i) {
+        saved.textColor[i] = text.textColor[i];
+        saved.outlineColor[i] = text.outlineColor[i];
+        saved.backgroundColor[i] = text.backgroundColor[i];
+    }
+    saved.outlineWidth = text.outlineWidth;
+    return saved;
+}
+
+TextSettings ToTextSettings(SavedText const& saved) {
+    TextSettings text;
+    text.text = saved.text;
+    text.fontFamily = saved.fontFamily.empty() ? std::wstring(L"Meiryo") : saved.fontFamily;
+    text.fontSize = std::clamp(saved.fontSize, 16.0f, 160.0f);
+    text.bold = saved.bold;
+    text.italic = saved.italic;
+    text.alignment = std::clamp(saved.alignment, 0, 2);
+    for (int i = 0; i < 4; ++i) {
+        text.textColor[i] = saved.textColor[i];
+        text.outlineColor[i] = saved.outlineColor[i];
+        text.backgroundColor[i] = saved.backgroundColor[i];
+    }
+    text.outlineWidth = std::clamp(saved.outlineWidth, 0.0f, 16.0f);
+    return text;
+}
+
 // 映像キャプチャデバイス名を含む録音デバイスを 1 台探す。
 //   例：「MiraBox Video Capture」→「デジタル オーディオ インターフェイス (MiraBox Video Capture)」
 // USB キャプチャボードは、映像と音声が同じ名前を含む別のデバイス（moniker）として見える。
@@ -482,6 +608,19 @@ HMENU App::BuildMenuBar() {
     AppendMenuW(sourceMenu, MF_STRING, kCommandClearSources, L"すべてクリア(&C)");
     AppendMenuW(menuBar, MF_POPUP, reinterpret_cast<UINT_PTR>(sourceMenu), L"ソース(&S)");
 
+    // プロファイル（前回のレイアウトの復元と、名前付きのレイアウト）。
+    // 保存した一覧はメニューを開くたび（WM_INITMENUPOPUP）に作り直すので、ここでは枠だけ作る。
+    HMENU profileMenu = CreatePopupMenu();
+    AppendMenuW(profileMenu, MF_STRING, kCommandProfileSaveAs, L"名前を付けて保存(&S)...");
+    AppendMenuW(profileMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(
+        profileMenu,
+        MF_STRING | MF_GRAYED,
+        0,
+        L"（メニューを開くと保存した一覧を読み込みます）");
+    AppendMenuW(menuBar, MF_POPUP, reinterpret_cast<UINT_PTR>(profileMenu), L"プロファイル(&P)");
+    m_profileMenu = profileMenu;
+
     // 音声 → 二重音防止（ウィンドウのソースの音声を ON にしている間だけ、
     // そのアプリの出力先を仮想デバイスへ逃がして、二重に鳴らないようにする）。
     // デバイスの一覧はメニューを開くたび（WM_INITMENUPOPUP）に作り直すので、ここでは枠だけ作る。
@@ -561,6 +700,10 @@ bool App::CreateMainWindow(HINSTANCE instance, int showCommand) {
 
     ShowWindow(m_hwnd, showCommand);
     UpdateWindow(m_hwnd);
+
+    // 前回のウィンドウの位置・サイズ・最大化を、表示したあとに合わせる
+    // （WM_CREATE の時点で最大化すると、そのあとの ShowWindow で元に戻されてしまう）。
+    ApplySavedWindowGeometry();
     return true;
 }
 
@@ -621,6 +764,14 @@ bool App::OnCreate() {
     // 退避先は「なし」が既定なので、勝手に有効化はしない。
     m_audioRoute.Load();
 
+    // 前回のレイアウト（終了時に自動で保存したもの）を読んで、あれば復元する。
+    // 見つからないウィンドウ・デバイスは捨てずに待機状態にし、あとで自動で繋ぎ直す。
+    m_profiles.LoadDefault();
+    RestoreSessionLayout();
+
+    // ここまで済んだら、終了時にレイアウトを保存してよい。
+    m_initialized = true;
+
     UpdateTitle();
     UpdateScaleMenuChecks();
     return true;
@@ -650,7 +801,8 @@ LRESULT App::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     // UI（右クリックメニュー・音量パネル・ソースプロパティ）が開いているか。
     const bool uiActive = m_contextMenuRequested || m_contextMenuOpen ||
         m_volumeWindow.requested || m_volumeWindow.open ||
-        m_sourceProperties.requested || m_sourceProperties.open;
+        m_sourceProperties.requested || m_sourceProperties.open ||
+        m_saveProfileWindow.requested || m_saveProfileWindow.open;
 
     // UI を操作している間はキャンバス側のホバー表示を消す
     // （パネルを開いているのにソースの枠・音声ドットが残らないように）。
@@ -689,6 +841,10 @@ LRESULT App::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
         // （VB-Cable を後から入れた・抜いたときも、開き直せば一覧が合う）。
         if (reinterpret_cast<HMENU>(wParam) == m_audioRouteMenu) {
             FillAudioRouteMenu(m_audioRouteMenu);
+        }
+        // 「プロファイル」も開くたびに作り直す（保存・削除・追加がすぐ一覧に反映される）。
+        if (reinterpret_cast<HMENU>(wParam) == m_profileMenu) {
+            RebuildProfileMenu(m_profileMenu);
         }
         break;
 
@@ -806,6 +962,9 @@ LRESULT App::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_CLOSE:
+        // 終了する前に、いまのレイアウトを「前回の状態」として保存する
+        // （ソースを片付ける前の、この時点でしか正しい配置は取れない）。
+        SaveSessionLayout();
         DestroyWindow(hwnd);
         return 0;
 
@@ -854,6 +1013,11 @@ LRESULT App::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
             }
             return 0;
         }
+        if (wParam == kWaitingTimerId) {
+            // 待機中のソース（未起動のウィンドウ・未接続のデバイス）を探し直す。
+            CheckWaitingSources();
+            return 0;
+        }
         break;
 
     default:
@@ -882,11 +1046,17 @@ void App::OnPaint() {
 
 void App::OnDestroy() {
     m_running = false;
-    // モーダルループ用の描画タイマーを止めてから後片付けする
+    // 終了時のレイアウトの自動保存（WM_CLOSE を通らない終わり方でも 1 回だけ残す）。
+    SaveSessionLayout();
+    // モーダルループ用の描画タイマーと、待機中ソースの再接続タイマーを止めてから後片付けする
     // （止め忘れると破棄済みのウィンドウへ WM_TIMER が届きうる）。
     m_menuLoopDepth = 0;
     m_sizeMoveDepth = 0;
     UpdateModalRenderTimer();
+    if (m_waitingTimer) {
+        KillTimer(m_hwnd, kWaitingTimerId);
+        m_waitingTimer = false;
+    }
     ResetDrag();
     CloseSourcePropertiesWindow();
     CloseSourceVolumeWindow();
@@ -912,6 +1082,7 @@ void App::OnDestroy() {
         m_viewMenu = nullptr;
         m_audioMenu = nullptr;
         m_audioRouteMenu = nullptr;
+        m_profileMenu = nullptr;
     }
     PostQuitMessage(0);
 }
@@ -972,6 +1143,7 @@ void App::Render() {
     const float cropMarkColor[4] = { 0.30f, 0.85f, 0.45f, 1.0f };
     const float audioOnColor[4] = { 0.24f, 0.86f, 0.42f, 1.0f };
     const float audioLostColor[4] = { 0.95f, 0.55f, 0.20f, 1.0f };
+    const float waitingBorder[4] = { 0.42f, 0.45f, 0.50f, 0.85f };
 
     for (size_t i = 0; i < m_sources.size(); ++i) {
         SourceItem& item = m_sources[i];
@@ -999,6 +1171,24 @@ void App::Render() {
             }
         } else {
             m_renderer.DrawSolid(box, placeholderColor);
+            // 待機中（相手が見つかるのを待っている）ソースは、薄い点線風の枠でそれとなく示す。
+            // 何のソースかは、ホバーしたときに ImGui の札で出す（BuildWaitingOverlay）。
+            if (item.waiting) {
+                constexpr int kDashes = 9;
+                constexpr int kGaps = 8;
+                for (int d = 0; d < kDashes; ++d) {
+                    const float left = box.left + box.Width() * static_cast<float>(d) / kDashes;
+                    const float width = box.Width() / kDashes * 0.55f;
+                    m_renderer.DrawSolid(MakeRect(left, box.top, left + width, box.top + 2.0f), waitingBorder);
+                    m_renderer.DrawSolid(MakeRect(left, box.bottom - 2.0f, left + width, box.bottom), waitingBorder);
+                }
+                for (int d = 0; d < kGaps; ++d) {
+                    const float top = box.top + box.Height() * static_cast<float>(d) / kGaps;
+                    const float height = box.Height() / kGaps * 0.55f;
+                    m_renderer.DrawSolid(MakeRect(box.left, top, box.left + 2.0f, top + height), waitingBorder);
+                    m_renderer.DrawSolid(MakeRect(box.right - 2.0f, top, box.right, top + height), waitingBorder);
+                }
+            }
         }
 
         // 枠線・クロップの緑線・音声ドットは、そのソースを操作している間（ドラッグ中）か、
@@ -1050,6 +1240,8 @@ void App::Render() {
         BuildContextMenuPopup();
         BuildVolumePanel();
         BuildSourcePropertiesPanel();
+        BuildSaveProfilePanel();
+        BuildWaitingOverlay();
         ImGui::Render();
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
     }
@@ -1084,6 +1276,21 @@ void App::Render() {
             CloseSourcePropertiesWindow();
         }
     }
+
+    // 「プロファイル → 名前を付けて保存」の入力パネルの OK / キャンセルも、
+    // フレームの外で実行する（保存はファイル書き込みを伴うため）。
+    if (m_saveProfileWindow.action != 0) {
+        const int action = m_saveProfileWindow.action;
+        m_saveProfileWindow.action = 0;
+        if (action == 1) {
+            SaveProfileFromWindow();
+        } else {
+            CloseSaveProfileWindow();
+        }
+    }
+
+    // 待機中のソースが残っていれば再接続タイマーを走らせ、無くなったら止める。
+    UpdateWaitingTimer();
 
     // モーダルループ用タイマーが「直前に描いたか」を判定するための印。
     m_modalFrameDrawn = true;
@@ -1140,10 +1347,17 @@ void App::UpdateModalRenderTimer() {
 
 void App::PruneClosedSources() {
     for (size_t i = 0; i < m_sources.size();) {
+        // 待機中のソースは capture を持たないので、ここでは何もしない
+        // （相手が見つかるのを待っているだけ）。
+        if (m_sources[i].waiting || !m_sources[i].capture) {
+            ++i;
+            continue;
+        }
+
         ICaptureSource* source = m_sources[i].capture.get();
-        bool dead = (!source) || source->IsClosed();
+        bool dead = source->IsClosed();
         if (!dead) {
-            // ウィンドウのソースだけ、対象ウィンドウが閉じられたら取り除く。
+            // ウィンドウのソースだけ、対象ウィンドウが閉じられたら「待機」に移す。
             // キャプチャデバイスのソースは TargetWindow() が nullptr なのでここでは死んでいない。
             const HWND target = source->TargetWindow();
             if (target != nullptr && !IsWindow(target)) {
@@ -1151,11 +1365,10 @@ void App::PruneClosedSources() {
             }
         }
         if (dead) {
-            CloseSourceVolumeWindow();
-            StopSourceAudio(m_sources[i], true);
-            m_sources.erase(m_sources.begin() + static_cast<std::ptrdiff_t>(i));
-            AdjustSelectionAfterRemoval(i);
-            UpdateTitle();
+            // 設定（位置・トリミング・音声）を保ったまま待機状態にする。
+            // アプリを起動し直したりデバイスを挿し直したら、タイマーが自動で繋ぎ直す。
+            MoveSourceToWaiting(i);
+            ++i;
         } else {
             ++i;
         }
@@ -1200,13 +1413,15 @@ void App::AddSource() {
 }
 
 // ウィンドウのソースを作ってキャプチャを開始する（失敗したら理由を出して false）。
-bool App::CreateWindowSourceItem(SourceItem& item, WindowEntry const& entry) {
+bool App::CreateWindowSourceItem(SourceItem& item, WindowEntry const& entry, bool quiet) {
     if (!m_rtDevice || !m_renderer.Device()) {
-        MessageBoxW(
-            m_hwnd,
-            L"Direct3D デバイスの準備ができていません。アプリを起動し直してみてください。",
-            L"MultiCapView (MCV)",
-            MB_OK | MB_ICONWARNING);
+        if (!quiet) {
+            MessageBoxW(
+                m_hwnd,
+                L"Direct3D デバイスの準備ができていません。アプリを起動し直してみてください。",
+                L"MultiCapView (MCV)",
+                MB_OK | MB_ICONWARNING);
+        }
         return false;
     }
 
@@ -1214,32 +1429,53 @@ bool App::CreateWindowSourceItem(SourceItem& item, WindowEntry const& entry) {
     try {
         source->Start(m_rtDevice, m_renderer.Device(), entry.hwnd, entry.title);
     } catch (winrt::hresult_error const& error) {
-        ShowCaptureError(m_hwnd, entry, error);
+        if (!quiet) {
+            ShowCaptureError(m_hwnd, entry, error);
+        }
         return false;
     } catch (...) {
-        MessageBoxW(
-            m_hwnd,
-            L"キャプチャの開始中に予期しないエラーが発生しました。",
-            L"MultiCapView (MCV)",
-            MB_OK | MB_ICONWARNING);
+        if (!quiet) {
+            MessageBoxW(
+                m_hwnd,
+                L"キャプチャの開始中に予期しないエラーが発生しました。",
+                L"MultiCapView (MCV)",
+                MB_OK | MB_ICONWARNING);
+        }
         return false;
     }
 
     item.capture = std::move(source);
     item.audioDeviceId.clear();
     item.audioDeviceName.clear();
+
+    // 復元・自動再接続の手がかり（実行ファイル名とタイトル）を覚えておく。
+    item.restoreKind = SavedKind::Window;
+    item.restoreWindowTitle = entry.title;
+    item.restoreWindowExe = entry.processName;
+    if (item.restoreWindowExe.empty() && entry.hwnd != nullptr) {
+        DWORD processId = 0;
+        GetWindowThreadProcessId(entry.hwnd, &processId);
+        item.restoreWindowExe = ProcessImageName(processId);
+    }
+    item.waiting = false;
     return true;
 }
 
 // 画面全体（モニター）のソースを作ってキャプチャを開始する。
 // モニター全体なので単一アプリの音声ではなく、音声はなし。
-bool App::CreateMonitorSourceItem(SourceItem& item, HMONITOR monitor, std::wstring const& monitorName) {
+bool App::CreateMonitorSourceItem(
+    SourceItem& item,
+    HMONITOR monitor,
+    std::wstring const& monitorName,
+    bool quiet) {
     if (!m_rtDevice || !m_renderer.Device()) {
-        MessageBoxW(
-            m_hwnd,
-            L"Direct3D デバイスの準備ができていません。アプリを起動し直してみてください。",
-            L"MultiCapView (MCV)",
-            MB_OK | MB_ICONWARNING);
+        if (!quiet) {
+            MessageBoxW(
+                m_hwnd,
+                L"Direct3D デバイスの準備ができていません。アプリを起動し直してみてください。",
+                L"MultiCapView (MCV)",
+                MB_OK | MB_ICONWARNING);
+        }
         return false;
     }
     if (monitor == nullptr) {
@@ -1254,14 +1490,18 @@ bool App::CreateMonitorSourceItem(SourceItem& item, HMONITOR monitor, std::wstri
             monitor,
             monitorName.empty() ? std::wstring(L"画面全体") : monitorName);
     } catch (winrt::hresult_error const& error) {
-        ShowMonitorCaptureError(m_hwnd, monitorName, error);
+        if (!quiet) {
+            ShowMonitorCaptureError(m_hwnd, monitorName, error);
+        }
         return false;
     } catch (...) {
-        MessageBoxW(
-            m_hwnd,
-            L"画面全体のキャプチャの開始中に予期しないエラーが発生しました。",
-            L"MultiCapView (MCV)",
-            MB_OK | MB_ICONWARNING);
+        if (!quiet) {
+            MessageBoxW(
+                m_hwnd,
+                L"画面全体のキャプチャの開始中に予期しないエラーが発生しました。",
+                L"MultiCapView (MCV)",
+                MB_OK | MB_ICONWARNING);
+        }
         return false;
     }
 
@@ -1269,23 +1509,45 @@ bool App::CreateMonitorSourceItem(SourceItem& item, HMONITOR monitor, std::wstri
     item.audioDeviceId.clear();
     item.audioDeviceName.clear();
     item.audioEnabled = false;
+
+    // 復元の手がかり（HMONITOR は再起動で変わるので、デバイス名と並び順で覚える）。
+    item.restoreKind = SavedKind::Monitor;
+    item.restoreMonitorDevice.clear();
+    item.restoreMonitorIndex = -1;
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    if (GetMonitorInfoW(monitor, &info)) {
+        item.restoreMonitorDevice = info.szDevice;
+        const std::vector<MonitorEntry> monitors = EnumerateMonitors();
+        for (size_t i = 0; i < monitors.size(); ++i) {
+            if (monitors[i].monitor == monitor) {
+                item.restoreMonitorIndex = static_cast<int>(i);
+                break;
+            }
+        }
+    }
+    item.waiting = false;
     return true;
 }
 
 // 字幕のソースを作る（Direct2D + DirectWrite で文字をテクスチャにする）。
-bool App::CreateTextSourceItem(SourceItem& item, TextSettings const& settings) {
+bool App::CreateTextSourceItem(SourceItem& item, TextSettings const& settings, bool quiet) {
     if (!m_renderer.Device()) {
-        MessageBoxW(
-            m_hwnd,
-            L"Direct3D デバイスの準備ができていません。アプリを起動し直してみてください。",
-            L"MultiCapView (MCV)",
-            MB_OK | MB_ICONWARNING);
+        if (!quiet) {
+            MessageBoxW(
+                m_hwnd,
+                L"Direct3D デバイスの準備ができていません。アプリを起動し直してみてください。",
+                L"MultiCapView (MCV)",
+                MB_OK | MB_ICONWARNING);
+        }
         return false;
     }
 
     auto source = std::make_unique<TextSource>();
     if (!source->Start(m_renderer.Device(), settings)) {
-        ShowTextSourceError(m_hwnd);
+        if (!quiet) {
+            ShowTextSourceError(m_hwnd);
+        }
         return false;
     }
 
@@ -1295,6 +1557,10 @@ bool App::CreateTextSourceItem(SourceItem& item, TextSettings const& settings) {
     item.audioEnabled = false;
     item.audioId = 0;
     item.audioSharedGraph = false;
+
+    item.restoreKind = SavedKind::Text;
+    item.restoreText = settings;
+    item.waiting = false;
     return true;
 }
 
@@ -1314,6 +1580,20 @@ bool App::SourceSupportsAudio(SourceItem const& item) {
 
 // ソースの種別（ソースプロパティの初期表示に使う）。
 App::SourceKind App::SourceItemKind(SourceItem const& item) {
+    if (!item.capture) {
+        // 待機中のソースは、覚えておいた種別で答える。
+        switch (item.restoreKind) {
+        case SavedKind::CaptureDevice:
+            return SourceKind::CaptureDevice;
+        case SavedKind::Monitor:
+            return SourceKind::Monitor;
+        case SavedKind::Text:
+            return SourceKind::Text;
+        case SavedKind::Window:
+        default:
+            return SourceKind::Window;
+        }
+    }
     if (dynamic_cast<TextSource*>(item.capture.get()) != nullptr) {
         return SourceKind::Text;
     }
@@ -1383,13 +1663,16 @@ bool App::CreateDeviceSourceItem(
     VideoDeviceEntry const& entry,
     std::wstring const& audioDeviceId,
     std::wstring const& audioDeviceName,
-    bool audioEnabled) {
+    bool audioEnabled,
+    bool quiet) {
     if (!m_renderer.Device()) {
-        MessageBoxW(
-            m_hwnd,
-            L"Direct3D デバイスの準備ができていません。アプリを起動し直してみてください。",
-            L"MultiCapView (MCV)",
-            MB_OK | MB_ICONWARNING);
+        if (!quiet) {
+            MessageBoxW(
+                m_hwnd,
+                L"Direct3D デバイスの準備ができていません。アプリを起動し直してみてください。",
+                L"MultiCapView (MCV)",
+                MB_OK | MB_ICONWARNING);
+        }
         return false;
     }
 
@@ -1429,17 +1712,21 @@ bool App::CreateDeviceSourceItem(
         if (externalAudioId != 0) {
             m_audio.RemoveSource(externalAudioId);
         }
-        ShowDeviceCaptureError(m_hwnd, entry, error);
+        if (!quiet) {
+            ShowDeviceCaptureError(m_hwnd, entry, error);
+        }
         return false;
     } catch (...) {
         if (externalAudioId != 0) {
             m_audio.RemoveSource(externalAudioId);
         }
-        MessageBoxW(
-            m_hwnd,
-            L"キャプチャデバイスの開始中に予期しないエラーが発生しました。",
-            L"MultiCapView (MCV)",
-            MB_OK | MB_ICONWARNING);
+        if (!quiet) {
+            MessageBoxW(
+                m_hwnd,
+                L"キャプチャデバイスの開始中に予期しないエラーが発生しました。",
+                L"MultiCapView (MCV)",
+                MB_OK | MB_ICONWARNING);
+        }
         return false;
     }
 
@@ -1458,6 +1745,11 @@ bool App::CreateDeviceSourceItem(
     item.audioDeviceName = audioDeviceName;
     item.audioId = externalAudioId;
     item.audioSharedGraph = sharedAudio;
+    // 復元・自動再接続の手がかり（DevicePath と表示名）。
+    item.restoreKind = SavedKind::CaptureDevice;
+    item.restoreDevicePath = entry.devicePath;
+    item.restoreDeviceName = entry.friendlyName;
+    item.waiting = false;
     // 音声を ON で追加する場合は、ミュートを外してそのまま鳴らす。
     item.audioEnabled = audioEnabled && externalAudioId != 0;
     if (item.audioEnabled) {
@@ -1677,6 +1969,16 @@ void App::BuildContextMenuPopup() {
     const bool isBack = index <= 0;
     const bool audioCapable = SourceSupportsAudio(item);
 
+    if (item.waiting) {
+        // 待機中（相手の起動・接続待ち）のときは、そのことが分かるようにする。
+        ImGui::TextDisabled("待機中（見つかると自動で接続します）");
+        if (ImGui::MenuItem("今すぐ再接続を試す")) {
+            QueueContextMenuCommand(index, kCommandSourceReconnect);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::Separator();
+    }
+
     if (ImGui::MenuItem("ソースプロパティ...")) {
         QueueContextMenuCommand(index, kCommandSourceProperties);
         ImGui::CloseCurrentPopup();
@@ -1793,7 +2095,15 @@ void App::OnCommand(UINT commandId) {
     case kCommandScaleNisSharpen:
         SetScaleMode(ScaleMode::NisSharpen);
         break;
+    case kCommandProfileSaveAs:
+        ShowSaveProfileWindow();
+        break;
     default:
+        // 「プロファイル」の保存済み一覧と削除のサブメニュー（番号から名前を引く）
+        if (commandId >= kCommandProfileApplyBase) {
+            HandleProfileMenuCommand(commandId);
+            break;
+        }
         // 「二重音防止の出力退避先」のデバイス（メニューを開いたときに並べた順）
         if (commandId >= kCommandAudioRouteDeviceBase &&
             commandId < kCommandAudioRouteDeviceBase + kMaxAudioRouteDevices) {
@@ -2269,6 +2579,10 @@ void App::UpdateTitle() {
     // 今どの補間モードで描いているかが分かるようにしておく
     title += L" ｜ 補間: ";
     title += ScaleModeShortLabel(m_renderer.GetScaleMode());
+    if (!m_currentProfileName.empty()) {
+        title += L" ｜ ";
+        title += TruncateMenuText(m_currentProfileName, 40);
+    }
     if (m_hwnd) {
         SetWindowTextW(m_hwnd, title.c_str());
     }
@@ -2376,6 +2690,19 @@ void App::HandleSourceCommand(int index, UINT commandId) {
         break;
     case kCommandRemoveSource:
         RemoveSource(static_cast<size_t>(index));
+        break;
+    case kCommandSourceReconnect:
+        if (m_sources[static_cast<size_t>(index)].waiting) {
+            if (!ReconnectWaitingSource(static_cast<size_t>(index))) {
+                MessageBoxW(
+                    m_hwnd,
+                    L"まだ見つかりませんでした。\n\n"
+                    L"アプリを起動するか、キャプチャデバイスを接続してから、もう一度試してみてください\n"
+                    L"（見つかり次第、自動でも繋ぎ直します）。",
+                    L"MultiCapView (MCV)",
+                    MB_OK | MB_ICONINFORMATION);
+            }
+        }
         break;
     default:
         break;
@@ -2595,6 +2922,16 @@ void App::ToggleSourceAudio(int index) {
     }
     SourceItem& item = m_sources[static_cast<size_t>(index)];
 
+    // 待機中のソースは鳴らせないので、復帰したときに鳴らすかどうかだけを切り替える。
+    if (item.waiting || !item.capture) {
+        if (!KindSupportsAudio(item.restoreKind)) {
+            return;
+        }
+        item.waitingAudio = !item.waitingAudio;
+        UpdateTitle();
+        return;
+    }
+
     if (item.audioEnabled) {
         StopSourceAudio(item);
         UpdateTitle();
@@ -2605,7 +2942,8 @@ void App::ToggleSourceAudio(int index) {
 }
 
 // 音声を ON にする（ウィンドウならプロセスループバック、キャプチャデバイスなら録音デバイス）。
-void App::StartSourceAudio(int index) {
+// quiet … 失敗してもダイアログを出さない（復元・自動再接続のとき）。
+void App::StartSourceAudio(int index, bool quiet) {
     if (index < 0 || static_cast<size_t>(index) >= m_sources.size()) {
         return;
     }
@@ -2616,13 +2954,15 @@ void App::StartSourceAudio(int index) {
 
     // 画面全体・字幕のソースには音声がない（単一アプリの音声でも録音デバイスでもない）。
     if (!SourceSupportsAudio(item)) {
-        MessageBoxW(
-            m_hwnd,
-            L"このソース（画面全体／字幕）は音声を出力できません。\n\n"
-            L"画面全体の音声はまだ取り込めません。音を出したいときは、\n"
-            L"そのアプリのウィンドウを「ウィンドウ」のソースとして追加してください。",
-            L"MultiCapView (MCV)",
-            MB_OK | MB_ICONINFORMATION);
+        if (!quiet) {
+            MessageBoxW(
+                m_hwnd,
+                L"このソース（画面全体／字幕）は音声を出力できません。\n\n"
+                L"画面全体の音声はまだ取り込めません。音を出したいときは、\n"
+                L"そのアプリのウィンドウを「ウィンドウ」のソースとして追加してください。",
+                L"MultiCapView (MCV)",
+                MB_OK | MB_ICONINFORMATION);
+        }
         return;
     }
 
@@ -2639,7 +2979,9 @@ void App::StartSourceAudio(int index) {
         if (id == 0) {
             // 音声を取れなかったので、逃がした出力先は元に戻す（無音のままにしない）。
             UnrouteSourceAudioOutput(item);
-            ShowAudioStartError(m_hwnd, error, false);
+            if (!quiet) {
+                ShowAudioStartError(m_hwnd, error, false);
+            }
             return;
         }
         item.audioEnabled = true;
@@ -2700,14 +3042,18 @@ void App::StartSourceAudio(int index) {
         if (!error.empty() && !fallbackError.empty()) {
             message += L"\n（別のグラフでも開けませんでした: " + fallbackError + L"）";
         }
-        ShowAudioStartError(m_hwnd, message, true);
+        if (!quiet) {
+            ShowAudioStartError(m_hwnd, message, true);
+        }
         return;
     }
 
     std::wstring error;
     const uint64_t id = m_audio.AddInputSource(item.audioDeviceId, error);
     if (id == 0) {
-        ShowAudioStartError(m_hwnd, error, true);
+        if (!quiet) {
+            ShowAudioStartError(m_hwnd, error, true);
+        }
         return;
     }
     item.audioEnabled = true;
@@ -3252,10 +3598,13 @@ void App::ShowSourceProperties(int index, SourceKind initialKind) {
     bool audioEnabled = false;
     if (editing) {
         SourceItem const& item = m_sources[static_cast<size_t>(index)];
-        audioEnabled = item.audioEnabled;
+        audioEnabled = item.waiting ? item.waitingAudio : item.audioEnabled;
         kind = SourceItemKind(item);
         if (auto* textSource = dynamic_cast<TextSource*>(item.capture.get())) {
             textSettings = textSource->Settings();
+        } else if (!item.capture) {
+            // 待機中（まだ繋がっていない）の字幕は、覚えておいた設定を出す。
+            textSettings = item.restoreText;
         }
     }
     m_sourceProperties.kind = kind;
@@ -3780,9 +4129,15 @@ bool App::ApplySourceSettings(int index, SourceSettings const& settings) {
         }
     }
 
+    // 待機中だったソースを設定し直して繋がったら、待機を終える。
+    if (item.capture) {
+        item.waiting = false;
+    }
+
     if (item.canvasFit) {
         FitSourceToCanvas(index);
     }
+    UpdateWaitingTimer();
     UpdateTitle();
     Render();
     return true;
@@ -4268,6 +4623,922 @@ void App::ApplyCropDrag(POINT const& point) {
     item.w = boxW;
     item.h = boxH;
     item.canvasFit = false;
+}
+
+// ---------------------------------------------------------------------------
+// レイアウトの保存・復元（前回の状態と、名前付きプロファイル）
+// ---------------------------------------------------------------------------
+
+// メニュー・タイトル・待機中の札に出すソースの名前。
+std::wstring App::SourceDisplayName(SourceItem const& item) {
+    if (item.capture && !item.capture->Title().empty()) {
+        return item.capture->Title();
+    }
+    switch (item.restoreKind) {
+    case SavedKind::CaptureDevice:
+        if (!item.restoreDeviceName.empty()) {
+            return item.restoreDeviceName;
+        }
+        return item.restoreDevicePath.empty() ? std::wstring(L"キャプチャデバイス")
+                                              : item.restoreDevicePath;
+    case SavedKind::Monitor:
+        return item.restoreMonitorDevice.empty() ? std::wstring(L"画面全体")
+                                                 : item.restoreMonitorDevice;
+    case SavedKind::Text: {
+        // 字幕は最初の行を名前代わりにする。
+        std::wstring firstLine = item.restoreText.text;
+        const size_t newline = firstLine.find(L'\n');
+        if (newline != std::wstring::npos) {
+            firstLine.resize(newline);
+        }
+        return firstLine.empty() ? std::wstring(L"字幕") : firstLine;
+    }
+    case SavedKind::Window:
+    default:
+        if (!item.restoreWindowTitle.empty()) {
+            return item.restoreWindowTitle;
+        }
+        return item.restoreWindowExe.empty() ? std::wstring(L"ウィンドウ") : item.restoreWindowExe;
+    }
+}
+
+// いまの状態を保存できる形にする。
+SavedLayout App::CaptureLayout() const {
+    SavedLayout layout;
+    layout.valid = true;
+
+    // ウィンドウの位置・サイズ（全画面中は、全画面に入る前の配置を保存する）
+    WINDOWPLACEMENT placement{};
+    placement.length = sizeof(placement);
+    bool havePlacement = false;
+    if (m_fullscreen) {
+        if (static_cast<size_t>(m_fullscreenPlacement.length) == sizeof(WINDOWPLACEMENT) &&
+            m_fullscreenPlacement.rcNormalPosition.right > m_fullscreenPlacement.rcNormalPosition.left) {
+            placement = m_fullscreenPlacement;
+            havePlacement = true;
+        }
+    } else if (m_hwnd && GetWindowPlacement(m_hwnd, &placement)) {
+        havePlacement = true;
+    }
+    if (havePlacement) {
+        layout.windowLeft = placement.rcNormalPosition.left;
+        layout.windowTop = placement.rcNormalPosition.top;
+        layout.windowRight = placement.rcNormalPosition.right;
+        layout.windowBottom = placement.rcNormalPosition.bottom;
+        layout.maximized = (placement.showCmd == SW_SHOWMAXIMIZED);
+    } else if (m_hwnd) {
+        RECT rect{};
+        if (GetWindowRect(m_hwnd, &rect)) {
+            layout.windowLeft = rect.left;
+            layout.windowTop = rect.top;
+            layout.windowRight = rect.right;
+            layout.windowBottom = rect.bottom;
+        }
+    }
+
+    layout.menuBarVisible = m_menuBarVisible;
+    layout.scaleMode = ScaleModeToInt(m_renderer.GetScaleMode());
+
+    layout.sources.reserve(m_sources.size());
+    for (SourceItem const& item : m_sources) {
+        SavedSource saved;
+
+        switch (SourceItemKind(item)) {
+        case SourceKind::CaptureDevice:
+            saved.kind = SavedKind::CaptureDevice;
+            break;
+        case SourceKind::Monitor:
+            saved.kind = SavedKind::Monitor;
+            break;
+        case SourceKind::Text:
+            saved.kind = SavedKind::Text;
+            break;
+        case SourceKind::Window:
+        default:
+            saved.kind = SavedKind::Window;
+            break;
+        }
+
+        saved.x = item.x;
+        saved.y = item.y;
+        saved.w = item.w;
+        saved.h = item.h;
+        saved.cropLeft = item.cropLeft;
+        saved.cropTop = item.cropTop;
+        saved.cropRight = item.cropRight;
+        saved.cropBottom = item.cropBottom;
+        saved.canvasFit = item.canvasFit;
+        saved.restoreX = item.restoreX;
+        saved.restoreY = item.restoreY;
+        saved.restoreW = item.restoreW;
+        saved.restoreH = item.restoreH;
+
+        // 待機中のソースは、復帰したときに鳴らす設定を保存する（いまは鳴っていない）。
+        saved.audioEnabled = item.waiting ? item.waitingAudio : item.audioEnabled;
+        saved.audioVolume = item.audioVolume;
+        saved.audioDeviceId = item.audioDeviceId;
+        saved.audioDeviceName = item.audioDeviceName;
+
+        switch (saved.kind) {
+        case SavedKind::Window:
+            saved.windowExe = item.restoreWindowExe;
+            saved.windowTitle = item.restoreWindowTitle;
+            if (item.capture) {
+                if (!item.capture->Title().empty()) {
+                    saved.windowTitle = item.capture->Title();
+                }
+                const DWORD processId = item.capture->ProcessId();
+                if (processId != 0) {
+                    const std::wstring exe = ProcessImageName(processId);
+                    if (!exe.empty()) {
+                        saved.windowExe = exe;
+                    }
+                }
+            }
+            break;
+        case SavedKind::CaptureDevice:
+            saved.devicePath = item.restoreDevicePath;
+            saved.deviceName = item.restoreDeviceName;
+            if (auto* deviceSource = dynamic_cast<VideoDeviceSource*>(item.capture.get())) {
+                if (!deviceSource->DevicePath().empty()) {
+                    saved.devicePath = deviceSource->DevicePath();
+                }
+            }
+            break;
+        case SavedKind::Monitor: {
+            saved.monitorDevice = item.restoreMonitorDevice;
+            saved.monitorIndex = item.restoreMonitorIndex;
+            if (auto* monitorSource = dynamic_cast<CaptureSource*>(item.capture.get())) {
+                HMONITOR monitor = monitorSource->TargetMonitor();
+                MONITORINFOEXW info{};
+                info.cbSize = sizeof(info);
+                if (monitor != nullptr && GetMonitorInfoW(monitor, &info)) {
+                    saved.monitorDevice = info.szDevice;
+                    const std::vector<MonitorEntry> monitors = EnumerateMonitors();
+                    for (size_t i = 0; i < monitors.size(); ++i) {
+                        if (monitors[i].monitor == monitor) {
+                            saved.monitorIndex = static_cast<int>(i);
+                            break;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case SavedKind::Text:
+            saved.text = ToSavedText(item.restoreText);
+            if (auto* textSource = dynamic_cast<TextSource*>(item.capture.get())) {
+                saved.text = ToSavedText(textSource->Settings());
+            }
+            break;
+        }
+
+        layout.sources.push_back(std::move(saved));
+    }
+
+    return layout;
+}
+
+// 保存したレイアウトを適用する（いまのソースはすべて作り直す）。
+bool App::ApplyLayout(SavedLayout const& layout, bool quiet) {
+    if (!layout.valid) {
+        return false;
+    }
+
+    ClearSources();
+    m_currentProfileName.clear();
+
+    SetScaleMode(ScaleModeFromInt(layout.scaleMode));
+    SetMenuBarVisible(layout.menuBarVisible);
+
+    for (SavedSource const& saved : layout.sources) {
+        SourceItem item;
+        item.x = std::clamp(saved.x, -1.0f, 2.0f);
+        item.y = std::clamp(saved.y, -1.0f, 2.0f);
+        item.w = std::clamp(saved.w, 0.02f, 2.0f);
+        item.h = std::clamp(saved.h, 0.02f, 2.0f);
+        item.cropLeft = std::clamp(saved.cropLeft, 0.0f, 1.0f);
+        item.cropTop = std::clamp(saved.cropTop, 0.0f, 1.0f);
+        item.cropRight = std::clamp(saved.cropRight, 0.0f, 1.0f);
+        item.cropBottom = std::clamp(saved.cropBottom, 0.0f, 1.0f);
+        if (item.cropRight - item.cropLeft < kMinCropSpan ||
+            item.cropBottom - item.cropTop < kMinCropSpan) {
+            item.cropLeft = 0.0f;
+            item.cropTop = 0.0f;
+            item.cropRight = 1.0f;
+            item.cropBottom = 1.0f;
+        }
+        item.canvasFit = saved.canvasFit;
+        item.restoreX = saved.restoreX;
+        item.restoreY = saved.restoreY;
+        item.restoreW = saved.restoreW;
+        item.restoreH = saved.restoreH;
+        item.audioVolume = std::clamp(saved.audioVolume, 0.0f, 1.0f);
+        item.audioDeviceId = saved.audioDeviceId;
+        item.audioDeviceName = saved.audioDeviceName;
+
+        // 復元の手がかり
+        item.restoreKind = saved.kind;
+        item.restoreWindowExe = saved.windowExe;
+        item.restoreWindowTitle = saved.windowTitle;
+        item.restoreDevicePath = saved.devicePath;
+        item.restoreDeviceName = saved.deviceName;
+        item.restoreMonitorDevice = saved.monitorDevice;
+        item.restoreMonitorIndex = saved.monitorIndex;
+        item.restoreText = ToTextSettings(saved.text);
+
+        // 鳴らす予定の音声（繋がってから実際に鳴らす）
+        item.waitingAudio = saved.audioEnabled;
+        item.waiting = true;
+
+        // 相手を探して繋ぐ。見つからなければ待機状態のまま置いておく
+        // （タイマーが自動で繋ぎ直す）。
+        if (TryStartSource(item)) {
+            item.waiting = false;
+        }
+
+        if (item.waiting) {
+            OutputDebugStringW(L"[MCV/profile] まだ見つからないソースを待機にしました: ");
+            OutputDebugStringW(SourceDisplayName(item).c_str());
+            OutputDebugStringW(L"\n");
+        }
+        m_sources.push_back(std::move(item));
+    }
+
+    // 繋がったソースのうち、音声 ON で保存されていたものを鳴らす
+    // （ダイアログは出さない。失敗しても映像はそのまま）。
+    for (size_t i = 0; i < m_sources.size(); ++i) {
+        SourceItem& item = m_sources[i];
+        if (!item.waiting && item.waitingAudio && KindSupportsAudio(item.restoreKind)) {
+            StartSourceAudio(static_cast<int>(i), true);
+        }
+    }
+
+    // 「キャンバスに合わせる」で広げていたソースは、広げ直す
+    for (size_t i = 0; i < m_sources.size(); ++i) {
+        if (m_sources[i].canvasFit) {
+            FitSourceToCanvas(static_cast<int>(i));
+        }
+    }
+
+    size_t waitingCount = 0;
+    for (SourceItem const& item : m_sources) {
+        if (item.waiting) {
+            ++waitingCount;
+        }
+    }
+
+    UpdateWaitingTimer();
+    UpdateTitle();
+    Render();
+
+    // プロファイルを切り替えたとき（quiet でないとき）は、待機中のソースがあれば伝える。
+    if (!quiet && waitingCount > 0 && m_hwnd) {
+        std::wstring message = std::to_wstring(waitingCount) +
+                               L" 件のソースはまだ相手が見つからず、待機中です。\n"
+                               L"アプリを起動するかキャプチャデバイスを接続すると、自動で繋ぎ直します\n"
+                               L"（タイトルバーの「ソース」の数には入っています）。";
+        MessageBoxW(m_hwnd, message.c_str(), L"MultiCapView (MCV)", MB_OK | MB_ICONINFORMATION);
+    }
+    return true;
+}
+
+void App::SaveSessionLayout() {
+    if (m_sessionSaved || !m_hwnd || !m_initialized) {
+        return;
+    }
+    m_sessionSaved = true;
+
+    m_profiles.SetLastSession(CaptureLayout());
+    if (!m_profiles.SaveDefault()) {
+        OutputDebugStringW(L"[MCV/profile] 前回のレイアウトを保存できませんでした: ");
+        OutputDebugStringW(m_profiles.LastError().c_str());
+        OutputDebugStringW(L"\n");
+    }
+}
+
+void App::RestoreSessionLayout() {
+    if (!m_profiles.HasLastSession()) {
+        return;
+    }
+    // 起動時はダイアログを出さずに、見つからないソースは待機状態のまま置く。
+    ApplyLayout(m_profiles.LastSession(), true);
+}
+
+void App::ApplySavedWindowGeometry() {
+    if (!m_hwnd || !m_profiles.HasLastSession()) {
+        return;
+    }
+    SavedLayout const& layout = m_profiles.LastSession();
+    const long width = layout.windowRight - layout.windowLeft;
+    const long height = layout.windowBottom - layout.windowTop;
+
+    if (width >= 320 && height >= 240) {
+        RECT rect{ layout.windowLeft, layout.windowTop, layout.windowRight, layout.windowBottom };
+        const bool onScreen = MonitorFromRect(&rect, MONITOR_DEFAULTTONULL) != nullptr;
+        if (onScreen) {
+            SetWindowPos(
+                m_hwnd,
+                nullptr,
+                static_cast<int>(layout.windowLeft),
+                static_cast<int>(layout.windowTop),
+                static_cast<int>(width),
+                static_cast<int>(height),
+                SWP_NOZORDER | SWP_NOACTIVATE);
+        } else {
+            // モニターを外した・解像度を変えたなどで画面の外になっていたら、位置は OS に任せる。
+            SetWindowPos(
+                m_hwnd,
+                nullptr,
+                0,
+                0,
+                static_cast<int>(width),
+                static_cast<int>(height),
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+
+    if (layout.maximized) {
+        ShowWindow(m_hwnd, SW_MAXIMIZE);
+    }
+}
+
+// 保存済みのレイアウトを、その場で適用する（メニューの一覧から選んだとき）。
+void App::ApplyProfile(std::wstring const& name) {
+    SavedLayout layout;
+    if (!m_profiles.GetProfile(name, layout)) {
+        std::wstring message = L"プロファイル「" + name + L"」を読み込めませんでした。";
+        MessageBoxW(m_hwnd, message.c_str(), L"MultiCapView (MCV)", MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    ApplyLayout(layout, false);
+    m_currentProfileName = TrimmedName(name);
+    UpdateTitle();
+}
+
+// ---------------------------------------------------------------------------
+// 「プロファイル → 名前を付けて保存」の入力パネル（ImGui）
+// ---------------------------------------------------------------------------
+
+void App::ShowSaveProfileWindow() {
+    m_saveProfileWindow = SaveProfileWindow{};
+
+    // すでにプロファイルを適用しているならその名前、そうでなければ連番の仮の名前。
+    std::wstring initial = m_currentProfileName;
+    if (initial.empty()) {
+        initial = L"レイアウト " + std::to_wstring(m_profiles.ProfileNames().size() + 1);
+    }
+    CopyUtf8ToBuffer(
+        WideToUtf8(initial),
+        m_saveProfileWindow.nameBuffer,
+        _countof(m_saveProfileWindow.nameBuffer));
+
+    m_saveProfileWindow.title = "プロファイルに名前を付けて保存##SaveProfile";
+    m_saveProfileWindow.requested = true;
+}
+
+void App::CloseSaveProfileWindow() {
+    m_saveProfileWindow = SaveProfileWindow{};
+}
+
+void App::BuildSaveProfilePanel() {
+    SaveProfileWindow& state = m_saveProfileWindow;
+
+    bool justOpened = false;
+    if (state.requested) {
+        state.requested = false;
+        state.open = true;
+        justOpened = true;
+
+        // メインウィンドウの真ん中に出す
+        const float scaledWidth = 420.0f * m_imguiScale;
+        const float scaledHeight = 156.0f * m_imguiScale;
+        RECT client{};
+        GetClientRect(m_hwnd, &client);
+        const float x = (std::max)(
+            0.0f, (static_cast<float>(client.right - client.left) - scaledWidth) * 0.5f);
+        const float y = (std::max)(
+            0.0f, (static_cast<float>(client.bottom - client.top) - scaledHeight) * 0.5f);
+        ImGui::SetNextWindowPos(ImVec2(x, y), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(scaledWidth, scaledHeight), ImGuiCond_Always);
+    }
+    if (!state.open) {
+        return;
+    }
+
+    bool open = true;
+    if (ImGui::Begin(
+            state.title.c_str(),
+            &open,
+            ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize)) {
+        ImGui::TextUnformatted("いまの配置（ソース・位置・トリミング・音声）に名前を付けて保存します。");
+        ImGui::TextDisabled("同じ名前があれば上書きします。");
+
+        if (justOpened) {
+            // 開いたらすぐ名前を打ち替えられるようにする（日本語 IME もそのまま使える）。
+            ImGui::SetKeyboardFocusHere();
+        }
+        ImGui::PushItemWidth(-1.0f);
+        const bool entered = ImGui::InputText(
+            "##name",
+            state.nameBuffer,
+            IM_ARRAYSIZE(state.nameBuffer),
+            ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::PopItemWidth();
+
+        if (!state.message.empty()) {
+            ImGui::TextWrapped("%s", state.message.c_str());
+        }
+
+        const float buttonHeight = 28.0f * m_imguiScale;
+        const float okWidth = 108.0f * m_imguiScale;
+        const float cancelWidth = 100.0f * m_imguiScale;
+        ImGui::SetCursorPosY(
+            ImGui::GetWindowHeight() - buttonHeight - ImGui::GetStyle().WindowPadding.y);
+        const float offsetX = (std::max)(
+            0.0f,
+            ImGui::GetContentRegionAvail().x -
+                (okWidth + cancelWidth + ImGui::GetStyle().ItemSpacing.x));
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + offsetX);
+        if (ImGui::Button("キャンセル", ImVec2(cancelWidth, buttonHeight))) {
+            state.action = 2;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("保存", ImVec2(okWidth, buttonHeight)) || entered) {
+            state.action = 1;
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            state.action = 2;
+        }
+    }
+    ImGui::End();
+
+    if (!open) {
+        state.action = 2; // × はキャンセル扱い
+    }
+}
+
+// 入力パネルの「保存」を実行する（Render の最後）。
+void App::SaveProfileFromWindow() {
+    const std::wstring name = TrimmedName(Utf8ToWide(m_saveProfileWindow.nameBuffer));
+    if (name.empty()) {
+        m_saveProfileWindow.message = "名前を入力してください。";
+        return;
+    }
+
+    if (!m_profiles.SetProfile(name, CaptureLayout())) {
+        const std::wstring error = m_profiles.LastError();
+        m_saveProfileWindow.message = WideToUtf8(
+            error.empty() ? std::wstring(L"保存できませんでした。") : error);
+        return;
+    }
+    if (!m_profiles.SaveDefault()) {
+        const std::wstring error = m_profiles.LastError();
+        m_saveProfileWindow.message = WideToUtf8(
+            error.empty() ? std::wstring(L"プロファイルを保存できませんでした。") : error);
+        return;
+    }
+
+    m_currentProfileName = name;
+    CloseSaveProfileWindow();
+    UpdateTitle();
+    Render();
+}
+
+// メニューの「プロファイル」を開くたびに、保存した一覧で作り直す。
+void App::RebuildProfileMenu(HMENU menu) {
+    if (!menu) {
+        return;
+    }
+    while (GetMenuItemCount(menu) > 0) {
+        // サブメニュー（削除）も、親から外すときに一緒に破棄される
+        DeleteMenu(menu, 0, MF_BYPOSITION);
+    }
+    m_profileMenuNames.clear();
+
+    AppendMenuW(menu, MF_STRING, kCommandProfileSaveAs, L"名前を付けて保存(&S)...");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+
+    std::vector<std::wstring> const& names = m_profiles.ProfileNames();
+    const size_t limit = (std::min)(names.size(), kMaxProfileMenuItems);
+    if (limit == 0) {
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"（保存したプロファイルはまだありません）");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(
+            menu,
+            MF_STRING | MF_GRAYED,
+            0,
+            L"前回終了時のレイアウトは、起動したときに自動で戻ります");
+        return;
+    }
+
+    m_profileMenuNames.assign(names.begin(), names.begin() + static_cast<std::ptrdiff_t>(limit));
+
+    for (size_t i = 0; i < limit; ++i) {
+        const std::wstring label = EscapeMenuText(TruncateMenuText(m_profileMenuNames[i], 60));
+        const UINT commandId = kCommandProfileApplyBase + static_cast<UINT>(i);
+        AppendMenuW(menu, MF_STRING, commandId, label.c_str());
+        if (!m_currentProfileName.empty() && m_profileMenuNames[i] == m_currentProfileName) {
+            CheckMenuItem(menu, commandId, MF_BYCOMMAND | MF_CHECKED);
+        }
+    }
+
+    HMENU deleteMenu = CreatePopupMenu();
+    if (deleteMenu) {
+        for (size_t i = 0; i < limit; ++i) {
+            const std::wstring label = EscapeMenuText(TruncateMenuText(m_profileMenuNames[i], 60));
+            AppendMenuW(
+                deleteMenu,
+                MF_STRING,
+                kCommandProfileDeleteBase + static_cast<UINT>(i),
+                label.c_str());
+        }
+        AppendMenuW(
+            menu,
+            MF_POPUP,
+            reinterpret_cast<UINT_PTR>(deleteMenu),
+            L"プロファイルを削除(&D)");
+    }
+}
+
+// メニューのプロファイル関係のコマンド（一覧から選んだ・削除する）。
+void App::HandleProfileMenuCommand(UINT commandId) {
+    if (commandId >= kCommandProfileDeleteBase &&
+        commandId < kCommandProfileDeleteBase + kMaxProfileMenuItems) {
+        const size_t index = static_cast<size_t>(commandId - kCommandProfileDeleteBase);
+        if (index >= m_profileMenuNames.size()) {
+            return;
+        }
+        const std::wstring name = m_profileMenuNames[index];
+        const std::wstring message = L"プロファイル「" + name +
+                                     L"」を削除しますか？\n\n"
+                                     L"いまの画面と、前回終了時のレイアウトは変わりません。";
+        if (MessageBoxW(
+                m_hwnd,
+                message.c_str(),
+                L"MultiCapView (MCV)",
+                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) {
+            return;
+        }
+
+        if (!m_profiles.DeleteProfile(name)) {
+            return;
+        }
+        if (!m_profiles.SaveDefault()) {
+            std::wstring error = m_profiles.LastError();
+            if (error.empty()) {
+                error = L"プロファイルを保存できませんでした。";
+            }
+            MessageBoxW(m_hwnd, error.c_str(), L"MultiCapView (MCV)", MB_OK | MB_ICONWARNING);
+        }
+        if (m_currentProfileName == name) {
+            m_currentProfileName.clear();
+        }
+        UpdateTitle();
+        return;
+    }
+
+    if (commandId >= kCommandProfileApplyBase &&
+        commandId < kCommandProfileApplyBase + kMaxProfileMenuItems) {
+        const size_t index = static_cast<size_t>(commandId - kCommandProfileApplyBase);
+        if (index >= m_profileMenuNames.size()) {
+            return;
+        }
+        ApplyProfile(m_profileMenuNames[index]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 未起動ウィンドウ・未接続デバイスの待機と自動再接続
+// ---------------------------------------------------------------------------
+
+// 待機中のソースが 1 つでもあれば、1.75 秒のタイマーで見回す（無くなったら止める）。
+void App::UpdateWaitingTimer() {
+    if (!m_hwnd) {
+        return;
+    }
+    bool anyWaiting = false;
+    for (SourceItem const& item : m_sources) {
+        if (item.waiting) {
+            anyWaiting = true;
+            break;
+        }
+    }
+    if (anyWaiting == m_waitingTimer) {
+        return;
+    }
+
+    if (anyWaiting) {
+        if (SetTimer(m_hwnd, kWaitingTimerId, kWaitingIntervalMs, nullptr) != 0) {
+            m_waitingTimer = true;
+        }
+    } else {
+        KillTimer(m_hwnd, kWaitingTimerId);
+        m_waitingTimer = false;
+    }
+}
+
+// WM_TIMER（kWaitingTimerId）から呼ぶ。待機中のソースの相手を探して繋ぎ直す。
+// 軽く済ませるため、メニュー操作中・ドラッグ中・パネルを開いている間は見送る。
+void App::CheckWaitingSources() {
+    if (!m_hwnd || !m_renderer.IsValid()) {
+        return;
+    }
+    if (m_dragIndex >= 0 || m_menuLoopDepth > 0 || m_sizeMoveDepth > 0) {
+        return; // 操作の邪魔をしない（次のタイマーでまた見る）
+    }
+    if (m_contextMenuOpen || m_volumeWindow.open || m_sourceProperties.open || m_saveProfileWindow.open) {
+        return;
+    }
+
+    bool anyWaiting = false;
+    for (SourceItem const& item : m_sources) {
+        if (item.waiting) {
+            anyWaiting = true;
+            break;
+        }
+    }
+    if (!anyWaiting) {
+        UpdateWaitingTimer();
+        return;
+    }
+
+    for (size_t i = 0; i < m_sources.size(); ++i) {
+        if (!m_sources[i].waiting) {
+            continue;
+        }
+        // 1 つ繋がったら、次のタイマーで残りを探す（1 回のタイマーで重い処理を続けない）。
+        if (ReconnectWaitingSource(i)) {
+            break;
+        }
+    }
+}
+
+// 待機中のソース 1 つを、いまの状態から探して繋ぎ直す。
+bool App::ReconnectWaitingSource(size_t index) {
+    if (index >= m_sources.size() || !m_sources[index].waiting) {
+        return false;
+    }
+    SourceItem& item = m_sources[index];
+
+    if (!TryStartSource(item)) {
+        return false;
+    }
+
+    item.waiting = false;
+    if (item.canvasFit) {
+        FitSourceToCanvas(static_cast<int>(index));
+    }
+    // 待機に入る前に音声を出していたソースは、繋がったら鳴らし直す（二重音防止の退避も効く）。
+    if (item.waitingAudio && KindSupportsAudio(item.restoreKind)) {
+        StartSourceAudio(static_cast<int>(index), true);
+    }
+
+    UpdateWaitingTimer();
+    UpdateTitle();
+    Render();
+    return true;
+}
+
+// item に記録した手がかり（種別・実行ファイル名・タイトル・DevicePath・モニター名）から
+// 相手を探してキャプチャを開始する。見つからなければ false（item は待機のまま）。
+// ダイアログは出さない（起動時・バックグラウンドの再接続では邪魔になるため）。
+bool App::TryStartSource(SourceItem& item) {
+    if (!m_renderer.Device()) {
+        return false;
+    }
+
+    switch (item.restoreKind) {
+    case SavedKind::Text:
+        // 字幕は相手を探す必要がない（作れなかったときだけ待機になる）。
+        return CreateTextSourceItem(item, item.restoreText, true);
+
+    case SavedKind::Monitor: {
+        const std::vector<MonitorEntry> monitors = EnumerateMonitors();
+        if (monitors.empty()) {
+            return false;
+        }
+        HMONITOR monitor = nullptr;
+        std::wstring label;
+        if (!item.restoreMonitorDevice.empty()) {
+            for (MonitorEntry const& entry : monitors) {
+                if (entry.deviceName == item.restoreMonitorDevice) {
+                    monitor = entry.monitor;
+                    label = entry.label;
+                    break;
+                }
+            }
+        }
+        if (monitor == nullptr && item.restoreMonitorIndex >= 0 &&
+            static_cast<size_t>(item.restoreMonitorIndex) < monitors.size()) {
+            const MonitorEntry& entry = monitors[static_cast<size_t>(item.restoreMonitorIndex)];
+            monitor = entry.monitor;
+            label = entry.label;
+        }
+        if (monitor == nullptr && monitors.size() == 1) {
+            // モニターが 1 台だけなら、番号が変わっていてもそれを使う。
+            monitor = monitors[0].monitor;
+            label = monitors[0].label;
+        }
+        if (monitor == nullptr) {
+            return false;
+        }
+        return CreateMonitorSourceItem(item, monitor, label, true);
+    }
+
+    case SavedKind::CaptureDevice: {
+        const std::vector<VideoDeviceEntry> devices = EnumerateVideoCaptureDevices();
+        if (devices.empty()) {
+            return false;
+        }
+        bool found = false;
+        VideoDeviceEntry matched;
+        if (!item.restoreDevicePath.empty()) {
+            for (VideoDeviceEntry const& entry : devices) {
+                if (entry.devicePath == item.restoreDevicePath) {
+                    matched = entry;
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (!found && !item.restoreDeviceName.empty()) {
+            // DevicePath は USB のポートで変わるので、ダメなら表示名で探す。
+            for (VideoDeviceEntry const& entry : devices) {
+                if (SameTextNoCase(entry.friendlyName, item.restoreDeviceName)) {
+                    matched = entry;
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (!found) {
+            return false;
+        }
+        // 録音デバイスは、保存したときのものを使う（見つからなければ自動の組み合わせに任せる）。
+        if (!CreateDeviceSourceItem(
+                item, matched, item.audioDeviceId, item.audioDeviceName, false, true)) {
+            if (!item.audioDeviceId.empty()) {
+                // 前の録音デバイスが無くなっている可能性があるので、音声なしで試す。
+                item.audioDeviceId.clear();
+                item.audioDeviceName.clear();
+                return CreateDeviceSourceItem(item, matched, std::wstring(), std::wstring(), false, true);
+            }
+            return false;
+        }
+        return true;
+    }
+
+    case SavedKind::Window:
+    default: {
+        if (item.restoreWindowExe.empty() && item.restoreWindowTitle.empty()) {
+            return false;
+        }
+        const std::vector<WindowEntry> windows = EnumerateCapturableWindows(m_hwnd);
+
+        // まず「実行ファイル名＋タイトル」で一致するもの、無ければ「実行ファイル名」で探す。
+        int exact = -1;
+        int byExe = -1;
+        for (int i = 0; i < static_cast<int>(windows.size()); ++i) {
+            WindowEntry const& entry = windows[static_cast<size_t>(i)];
+            if (!item.restoreWindowExe.empty()) {
+                if (!SameTextNoCase(entry.processName, item.restoreWindowExe)) {
+                    continue;
+                }
+                if (byExe < 0) {
+                    byExe = i;
+                }
+                if (!item.restoreWindowTitle.empty() &&
+                    SameTextNoCase(entry.title, item.restoreWindowTitle)) {
+                    exact = i;
+                    break;
+                }
+            } else if (!item.restoreWindowTitle.empty() &&
+                       SameTextNoCase(entry.title, item.restoreWindowTitle)) {
+                exact = i;
+                break;
+            }
+        }
+
+        const int chosen = (exact >= 0) ? exact : byExe;
+        if (chosen < 0) {
+            return false;
+        }
+        const WindowEntry entry = windows[static_cast<size_t>(chosen)];
+        return CreateWindowSourceItem(item, entry, true);
+    }
+    }
+}
+
+// 取り込みが止まったソースを、設定（位置・トリミング・音声）を保ったまま待機状態にする。
+void App::MoveSourceToWaiting(size_t index) {
+    if (index >= m_sources.size()) {
+        return;
+    }
+    SourceItem& item = m_sources[index];
+    if (item.waiting) {
+        return;
+    }
+
+    // 先に「何を映していたか」を覚えてから、キャプチャを閉じる。
+    if (item.capture) {
+        switch (SourceItemKind(item)) {
+        case SourceKind::Window:
+            if (!item.capture->Title().empty()) {
+                item.restoreWindowTitle = item.capture->Title();
+            }
+            {
+                const DWORD processId = item.capture->ProcessId();
+                if (processId != 0) {
+                    const std::wstring exe = ProcessImageName(processId);
+                    if (!exe.empty()) {
+                        item.restoreWindowExe = exe;
+                    }
+                }
+            }
+            break;
+        case SourceKind::CaptureDevice:
+            if (auto* deviceSource = dynamic_cast<VideoDeviceSource*>(item.capture.get())) {
+                if (!deviceSource->DevicePath().empty()) {
+                    item.restoreDevicePath = deviceSource->DevicePath();
+                }
+            }
+            break;
+        case SourceKind::Monitor:
+            if (auto* monitorSource = dynamic_cast<CaptureSource*>(item.capture.get())) {
+                HMONITOR monitor = monitorSource->TargetMonitor();
+                MONITORINFOEXW info{};
+                info.cbSize = sizeof(info);
+                if (monitor != nullptr && GetMonitorInfoW(monitor, &info)) {
+                    item.restoreMonitorDevice = info.szDevice;
+                }
+            }
+            break;
+        case SourceKind::Text:
+        default:
+            break;
+        }
+    }
+
+    OutputDebugStringW(L"[MCV/profile] 取り込みが止まったので待機にします: ");
+    OutputDebugStringW(SourceDisplayName(item).c_str());
+    OutputDebugStringW(L"\n");
+
+    if (m_dragIndex == static_cast<int>(index)) {
+        ResetDrag();
+    }
+    if (m_volumeWindow.open && m_volumeWindow.sourceIndex == static_cast<int>(index)) {
+        CloseSourceVolumeWindow();
+    }
+
+    // 音声の状態（鳴らすかどうか）は覚えておいて、繋がったら戻す。
+    item.waitingAudio = item.audioEnabled;
+    StopSourceAudio(item, true);
+    if (item.capture) {
+        item.capture->Stop();
+    }
+    item.capture.reset();
+    item.audioEnabled = false;
+
+    item.waiting = true;
+    UpdateWaitingTimer();
+    UpdateTitle();
+}
+
+// 待機中のソースに、ホバーしたときだけ「待機中」の札を出す。
+void App::BuildWaitingOverlay() {
+    const int index = (m_dragIndex >= 0) ? m_dragIndex : m_hoverIndex;
+    if (index < 0 || static_cast<size_t>(index) >= m_sources.size()) {
+        return;
+    }
+    SourceItem const& item = m_sources[static_cast<size_t>(index)];
+    if (!item.waiting) {
+        return;
+    }
+
+    RectF box{};
+    if (!GetSourceBoxPixels(index, box)) {
+        return;
+    }
+
+    const std::wstring name = SourceDisplayName(item);
+    ImGui::SetNextWindowPos(
+        ImVec2(box.left + 10.0f * m_imguiScale, box.top + 10.0f * m_imguiScale),
+        ImGuiCond_Always);
+    ImGui::SetNextWindowBgAlpha(0.72f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f * m_imguiScale, 6.0f * m_imguiScale));
+    ImGui::Begin(
+        "##WaitingLabel",
+        nullptr,
+        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
+            ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
+            ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBringToFrontOnFocus);
+    ImGui::TextUnformatted("待機中");
+    ImGui::TextDisabled("%s", WideToUtf8(TruncateMenuText(name, 48)).c_str());
+    ImGui::TextDisabled("見つかると自動で接続します");
+    ImGui::End();
+    ImGui::PopStyleVar();
 }
 
 } // namespace mcv
