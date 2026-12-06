@@ -137,7 +137,7 @@ README から移した、内部実装の詳細メモです。動作の仕組み�
 - **画面全体（モニター）のキャプチャ**: `CaptureSource` に `StartMonitor(HMONITOR)` を追加し、
   `IGraphicsCaptureItemInterop::CreateForMonitor` で作った `GraphicsCaptureItem` を
   ウィンドウのときと同じ `BeginCaptureItem()`（フレームプール・`FrameArrived`・`Recreate`）に渡します。
-  `TargetWindow()` は nullptr を返すので、ウィンドウが閉じたかどうかの判定では取り除かれません。
+  `TargetWindow()` は nullptr を返すので、ウィンドウが閉じたかどうかの判定（待機への切り替え）の対象にはなりません。
 - **字幕のテクスチャ**: `TextSource` が DirectWrite で測ったレイアウトから、縁取り分を含むテクスチャサイズを決め、
   `D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE` の `B8G8R8A8_UNORM` に Direct2D の
   `ID2D1DeviceContext`（`CreateBitmapFromDxgiSurface`、`D2D1_ALPHA_MODE_PREMULTIPLIED`）で描きます。
