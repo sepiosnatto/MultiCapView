@@ -87,6 +87,15 @@ private:
     // FrameArrived のコールバックスレッドでは「依頼を立てる」だけにして、ここ（描画スレッド）で実行する。
     void HandleRecreateRequest();
 
+    // フレーム受信の停止検知と復帰（描画スレッドから呼ぶ）。
+    // WGC のセッションは、対象の全画面化などで表示経路が切り替わると、
+    // エラーを出さないままフレーム供給だけが止まり、二度と復帰しないことがある。
+    // 受信が一定時間止まったらセッションを作り直して復帰を試みる。
+    void HandleStallWatchdog();
+    // セッションとプールだけを作り直す。対象（ウィンドウ／モニター）と
+    // 最後にコピーしたテクスチャ（m_srv）は残すので、作り直しの間も直前の絵が出続ける。
+    void RestartCaptureSession();
+
     wgc::GraphicsCaptureItem m_item{ nullptr };
     wgc::Direct3D11CaptureFramePool m_framePool{ nullptr };
     wgc::GraphicsCaptureSession m_session{ nullptr };
@@ -128,6 +137,15 @@ private:
     // 描画スレッドだけが触る再作成の状態（失敗時のバックオフ用）。
     uint64_t m_nextRecreateAttemptTick = 0;
     int m_recreateAttempts = 0;
+
+    // フレーム受信の停止検知（ウォッチドッグ）用。
+    // 最後にフレームを受け取った時刻（GetTickCount64）。コールバックスレッドが書く。
+    std::atomic<uint64_t> m_lastFrameTick{ 0 };
+    std::atomic<uint64_t> m_sessionRestarts{ 0 };
+    // 描画スレッドだけが触る作り直しの状態（連続作り直し時のバックオフ用）。
+    uint64_t m_nextRestartTick = 0;
+    int m_restartAttempts = 0;
+    uint64_t m_arrivedAtLastRestart = 0;
 
     // 切り分け用のカウンタ（OutputDebugStringW に出す）。
     std::atomic<uint64_t> m_framesArrived{ 0 };

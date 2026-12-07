@@ -15,6 +15,12 @@ namespace {
 // 介した循環待ちで固まることがあったため、余裕を持たせる。
 constexpr int kFramePoolBufferCount = 4;
 
+// フレームがこの時間来なければ、セッションが止まっているとみなす（ミリ秒）。
+constexpr uint64_t kStallThresholdMs = 3000;
+// 作り直し間隔の上限（ミリ秒）。静止画のウィンドウは正常でもフレームが来ないため、
+// 連続で作り直す場合は間隔を伸ばして、無駄な作り直しを抑える。
+constexpr uint64_t kRestartMaxDelayMs = 30000;
+
 // VS の「出力」ウィンドウにだけ出る簡易ログ。通常の表示は邪魔しない。
 void DebugLog(wchar_t const* format, ...) {
     wchar_t buffer[512]{};
@@ -98,6 +104,11 @@ void CaptureSource::Prepare(
     m_recreateRequested.store(false);
     m_recreateAttempts = 0;
     m_nextRecreateAttemptTick = 0;
+    m_lastFrameTick.store(0);
+    m_sessionRestarts.store(0);
+    m_nextRestartTick = 0;
+    m_restartAttempts = 0;
+    m_arrivedAtLastRestart = 0;
 }
 
 void CaptureSource::Start(
@@ -193,6 +204,9 @@ void CaptureSource::BeginCaptureItem() {
     DebugLog(L"Start: title=\"%s\" pool=%dx%d", m_title.c_str(), itemSize.Width, itemSize.Height);
 
     m_session.StartCapture();
+
+    // 最初のフレームが来るまでの猶予として、ウォッチドッグの時刻をここから数える。
+    m_lastFrameTick.store(GetTickCount64());
 }
 
 void CaptureSource::SetCursorVisible(bool visible) noexcept {
@@ -270,6 +284,9 @@ void CaptureSource::Stop() {
     m_recreateRequested.store(false);
     m_recreateAttempts = 0;
     m_nextRecreateAttemptTick = 0;
+    m_nextRestartTick = 0;
+    m_restartAttempts = 0;
+    m_arrivedAtLastRestart = 0;
 
     m_session = nullptr;
     m_framePool = nullptr;
@@ -385,6 +402,10 @@ void CaptureSource::ProcessFrame(wgc::Direct3D11CaptureFramePool const& pool) {
             m_aspect = static_cast<float>(contentSize.Width) / static_cast<float>(contentSize.Height);
         }
     }
+    if (!dropNewFrame) {
+        // ウォッチドッグ用に、最後にフレームを受け取った時刻を記録する。
+        m_lastFrameTick.store(GetTickCount64());
+    }
     if (dropNewFrame) {
         try {
             frame.Close();
@@ -457,6 +478,134 @@ void CaptureSource::HandleRecreateRequest() {
         m_nextRecreateAttemptTick = now + 500;
         DebugLog(L"Recreate 失敗 (不明な例外)");
     }
+}
+
+void CaptureSource::HandleStallWatchdog() {
+    if (m_stopped.load()) {
+        return;
+    }
+    if (m_target) {
+        if (!IsWindow(m_target)) {
+            return; // 閉じられたウィンドウは App::PruneClosedSources 側で取り除かれる
+        }
+    } else if (!m_monitor) {
+        return; // 対象が無い（開始前・停止後）
+    }
+
+    const uint64_t now = GetTickCount64();
+
+    if (m_target && IsIconic(m_target)) {
+        // 最小化中はフレームが来ないのが正常。復帰した直後に誤検知しないよう、
+        // 最小化の間は「最後の受信時刻」を進め続ける。
+        m_lastFrameTick.store(now);
+        return;
+    }
+
+    // フレームが十分な数流れたら、連続作り直しのバックオフを解除する。
+    // （作り直しの直後に届く初回フレームだけでは解除しない。静止画の
+    // ウィンドウでも初回フレームは届くため、それで解除すると間隔が伸びない。）
+    if (m_framesArrived.load() >= m_arrivedAtLastRestart + 30) {
+        m_restartAttempts = 0;
+    }
+
+    if (now < m_nextRestartTick) {
+        return;
+    }
+    const uint64_t last = m_lastFrameTick.load();
+    if (last == 0 || now - last < kStallThresholdMs) {
+        return;
+    }
+
+    // 一定時間フレームが来ていない。セッションが静かに死んでいる可能性がある。
+    ++m_restartAttempts;
+    uint64_t delay = kStallThresholdMs;
+    for (int i = 1; i < m_restartAttempts && delay < kRestartMaxDelayMs; ++i) {
+        delay *= 2;
+    }
+    m_nextRestartTick = now + (std::min)(delay, kRestartMaxDelayMs);
+    m_arrivedAtLastRestart = m_framesArrived.load();
+
+    try {
+        RestartCaptureSession();
+        m_sessionRestarts.fetch_add(1);
+        DebugLog(
+            L"フレーム停止を検知したためキャプチャを作り直しました (%d 回目): title=\"%s\"",
+            m_restartAttempts,
+            m_title.c_str());
+    } catch (hresult_error const& error) {
+        DebugLog(L"キャプチャの作り直しに失敗: %s", DescribeError(error).c_str());
+        if (m_target && !IsWindow(m_target)) {
+            m_closed.store(true);
+        }
+    } catch (...) {
+        DebugLog(L"キャプチャの作り直しに失敗 (不明な例外)");
+    }
+}
+
+void CaptureSource::RestartCaptureSession() {
+    // 描画スレッドから呼ぶ。セッションとプールだけを破棄して作り直す。
+    // Stop と違い、対象や最後にコピーしたテクスチャは残す。
+    if (m_framePool && m_handlerRegistered) {
+        try {
+            m_framePool.FrameArrived(m_frameArrivedToken);
+        } catch (...) {
+        }
+        m_handlerRegistered = false;
+    }
+    if (m_session) {
+        try {
+            m_session.Close();
+        } catch (...) {
+        }
+        m_session = nullptr;
+    }
+    if (m_framePool) {
+        try {
+            m_framePool.Close();
+        } catch (...) {
+        }
+        m_framePool = nullptr;
+    }
+
+    // 実行中のコールバックが終わるのを待ってから作り直す。
+    WaitForCallbackIdle();
+
+    // 旧プールのフレームはもう使えないので pending を空にする（Close はロックの外）。
+    wgc::Direct3D11CaptureFrame frameToClose{ nullptr };
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        frameToClose = m_pending;
+        m_pending = nullptr;
+        m_pendingTaken = false;
+        m_pendingContentWidth = 0;
+        m_pendingContentHeight = 0;
+    }
+    if (frameToClose) {
+        try {
+            frameToClose.Close();
+        } catch (...) {
+        }
+    }
+
+    m_recreateRequested.store(false);
+    m_recreateAttempts = 0;
+    m_nextRecreateAttemptTick = 0;
+
+    // アイテムから作り直す（アイテム側が古くなっている可能性もあるため）。
+    auto interop = get_activation_factory<wgc::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
+    if (m_target) {
+        check_hresult(interop->CreateForWindow(
+            m_target,
+            guid_of<wgc::GraphicsCaptureItem>(),
+            put_abi(m_item)));
+    } else {
+        check_hresult(interop->CreateForMonitor(
+            m_monitor,
+            guid_of<wgc::GraphicsCaptureItem>(),
+            put_abi(m_item)));
+    }
+
+    BeginCaptureItem();
 }
 
 void CaptureSource::FinishTakenFrame(wgc::Direct3D11CaptureFrame const& frame) {
@@ -637,16 +786,20 @@ ID3D11ShaderResourceView* CaptureSource::AcquireLatest(ID3D11DeviceContext* cont
     // プールの作り直しは描画スレッド（このスレッド）で行う。
     HandleRecreateRequest();
 
+    // フレーム受信が止まっていたら、セッションの作り直しで復帰を試みる。
+    HandleStallWatchdog();
+
     // 約 5 秒ごと（60fps なら 300 呼び出し）に状況を 1 行だけ出しておく。
     // 「映像が出ない」ときの切り分けは、この 1 行で受信・コピーのどこで止まっているかが分かる。
     ++m_acquireCalls;
     if ((m_acquireCalls % 300) == 0) {
         DebugLog(
-            L"状態: 受信 %llu / コピー %llu / テクスチャ失敗 %llu / Recreate 失敗 %llu / pool=%dx%d",
+            L"状態: 受信 %llu / コピー %llu / テクスチャ失敗 %llu / Recreate 失敗 %llu / 再起動 %llu / pool=%dx%d",
             static_cast<unsigned long long>(m_framesArrived.load()),
             static_cast<unsigned long long>(m_framesCopied.load()),
             static_cast<unsigned long long>(m_textureFailures.load()),
             static_cast<unsigned long long>(m_recreateFailures.load()),
+            static_cast<unsigned long long>(m_sessionRestarts.load()),
             m_poolWidth.load(),
             m_poolHeight.load());
     }
