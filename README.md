@@ -7,7 +7,7 @@
 独立したアプリにしたようなもので、Discord の画面共有にこのウィンドウをそのまま共有する、といった使い方を想定しています。
 
 <p align="center">
-  <img src="docs/images/main-window.png" width="780" alt="起動直後の MultiCapView。タイトルバーに「MultiCapView (MCV) | 補間: バイキュービック」、その下にメニューバー、黒いキャンバスが広がる">
+  <img src="docs/images/main-window.png" width="620" alt="起動直後の MultiCapView。タイトルバーに「MultiCapView (MCV) | 補間: バイキュービック」、その下にメニューバー、黒いキャンバスが広がる">
   <br>
   <sub>起動直後の画面。黒いキャンバスに、右クリックからソースを追加して並べていきます</sub>
 </p>
@@ -207,7 +207,7 @@
 ### メニューバー
 
 <p align="center">
-  <img src="docs/images/titlebar-menubar.png" width="780" alt="MultiCapView のタイトルバーとメニューバー。タイトルに「MultiCapView (MCV) | 補間: バイキュービック」、メニューは ソース / プロファイル / 音声 / 表示 / ファイル / ヘルプ">
+  <img src="docs/images/titlebar-menubar.png" width="592" alt="MultiCapView のタイトルバーとメニューバー。タイトルに「MultiCapView (MCV) | 補間: バイキュービック」、メニューは ソース / プロファイル / 音声 / 表示 / ファイル / ヘルプ">
   <br>
   <sub>タイトルバーには補間モードなど今の状態、その下にメニュー（ソース / プロファイル / 音声 / 表示 / ファイル / ヘルプ）</sub>
 </p>
