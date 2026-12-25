@@ -30,8 +30,12 @@ public:
 
     virtual std::wstring const& Title() const noexcept = 0;
 
-    // 取れなくなった（ウィンドウが閉じた・デバイスが抜かれた等）ら true。
-    // true になったソースは App がキャンバスから取り除く。
+    // 取れなくなった（ウィンドウが閉じた・モニターが外れた・デバイスが
+    // 抜かれた等）ら true。ウィンドウ / 画面全体は GraphicsCaptureItem.Closed
+    // と対象の生存確認（HWND の再利用はプロセス ID の照合で弾く）、
+    // デバイスは EC_DEVICE_LOST 等で検知する。
+    // true になったソースは App が待機へ移す（設定を保って繋ぎ直す）。
+    // 一度 true になったら、そのソースでは戻らない（開き直しは新しいソースで）。
     virtual bool IsClosed() const noexcept = 0;
 
     // 映像のアスペクト比（幅 / 高さ）。最初のフレームまでは推定値。

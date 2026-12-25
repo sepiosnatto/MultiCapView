@@ -53,9 +53,12 @@ public:
     //   録音デバイス → SampleGrabber（PCM）→ NullRenderer
     // を追加して接続する。呼び出しはグラフを組んでいるスレッド（COM は MTA）から行う。
     // 失敗したときは errorText に日本語の理由が入る。
+    // すでに接続している状態で呼ぶと E_UNEXPECTED（開き直すときは先に Detach する）。
     HRESULT Attach(IGraphBuilder* graph, std::wstring& errorText);
 
-    // グラフを止めたあとに呼ぶ。コールバックを外すので、以降は Push されない。
+    // できればグラフを止めたあとに呼ぶ。止める前に呼ばれても、実行中のコールバックの
+    // 完了を待ってから外すので、以降は Push されない。追加したフィルタはグラフから
+    // 取り除かれ、録音デバイスも解放される。
     void Detach();
 
     bool IsAttached() const noexcept;

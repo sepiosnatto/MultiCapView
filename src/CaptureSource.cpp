@@ -65,18 +65,32 @@ com_ptr<ID3D11Texture2D> GetTextureFromSurface(wgdd::IDirect3DSurface const& sur
     return texture;
 }
 
-// FrameArrived コールバックの実行中フラグを RAII で管理する
-struct CallbackGuard {
-    std::atomic<int>& counter;
+// 1 回の FrameArrived で取り切るフレーム数の上限。
+// プールのバッファ数（4）より十分大きく取ってあるので通常は当たらない。
+// 生産側が異常に速い場合にコールバックが戻らなくなるのを防ぐための保険で、
+// 取り残したぶんは後続の FrameArrived が拾う。
+constexpr int kMaxDrainFrames = 32;
 
-    explicit CallbackGuard(std::atomic<int>& value) noexcept : counter(value) {
-        counter.fetch_add(1, std::memory_order_acq_rel);
+// コールバックの入場管理（RAII）。先に実行中カウンタを増やしてから
+// 「受け付け中かつ世代が一致するか」を見るのが要点で、この順序なら
+// 停止側（受け付け停止 → カウンタが 0 になるのを待つ）と競合しても、
+// どちらかが必ず相手を見て、this へ触るコールバックが残らない。
+struct CallbackScope {
+    std::shared_ptr<CaptureCallbackGate> gate;
+    bool entered = false;
+
+    CallbackScope(std::shared_ptr<CaptureCallbackGate> value, uint64_t generation) noexcept
+        : gate(std::move(value)) {
+        gate->active.fetch_add(1, std::memory_order_acq_rel);
+        entered = gate->accepting.load(std::memory_order_acquire) &&
+            gate->generation.load(std::memory_order_acquire) == generation;
     }
-    ~CallbackGuard() {
-        counter.fetch_sub(1, std::memory_order_acq_rel);
+    ~CallbackScope() {
+        gate->active.fetch_sub(1, std::memory_order_acq_rel);
     }
-    CallbackGuard(CallbackGuard const&) = delete;
-    CallbackGuard& operator=(CallbackGuard const&) = delete;
+    bool Entered() const noexcept { return entered; }
+    CallbackScope(CallbackScope const&) = delete;
+    CallbackScope& operator=(CallbackScope const&) = delete;
 };
 
 } // namespace
@@ -89,7 +103,9 @@ void CaptureSource::Prepare(
     wgdd::IDirect3DDevice const& rtDevice,
     ID3D11Device* d3dDevice,
     std::wstring title) {
-    if (m_framePool) {
+    // 前回の開始が途中で失敗した場合も含め、残っているセッションや
+    // ハンドラがあれば先に片付ける（古い世代のコールバックを残さない）。
+    if (m_framePool || m_item || m_callbackGate->accepting.load()) {
         Stop();
     }
 
@@ -165,6 +181,29 @@ void CaptureSource::BeginCaptureItem() {
     if (itemSize.Width <= 0 || itemSize.Height <= 0) {
         throw hresult_error(E_INVALIDARG, L"対象のサイズが 0 です。");
     }
+
+    // コールバックの受け付けを開始し、まず対象の終了（Closed）を購読する。
+    // プールを作る前に登録しておくことで、準備中に閉じられても取りこぼさない。
+    // ラムダは this のほかにゲートと世代を持ち、入場確認を通ったときだけ
+    // this に触る（解除後に遅れて届いた呼び出しはゲートで弾かれる）。
+    const uint64_t generation = ArmCallbacks();
+    const std::shared_ptr<CaptureCallbackGate> gate = m_callbackGate;
+    m_itemClosedToken = m_item.Closed(
+        [this, gate, generation](
+            wgc::GraphicsCaptureItem const&,
+            winrt::Windows::Foundation::IInspectable const&) {
+            CallbackScope scope(gate, generation);
+            if (scope.Entered()) {
+                OnItemClosed();
+            }
+        });
+    m_itemClosedRegistered = true;
+
+    // 登録より前に既に閉じられていた場合は Closed が来ないことがあるので、
+    // 対象の生存もここで一度確認しておく（App が待機へ移せるように）。
+    if ((m_target && !IsTargetWindowAlive()) || (m_monitor && !IsTargetMonitorAlive())) {
+        m_closed.store(true);
+    }
     m_poolWidth.store(itemSize.Width);
     m_poolHeight.store(itemSize.Height);
     {
@@ -196,8 +235,13 @@ void CaptureSource::BeginCaptureItem() {
     }
 
     m_frameArrivedToken = m_framePool.FrameArrived(
-        [this](wgc::Direct3D11CaptureFramePool const& sender, winrt::Windows::Foundation::IInspectable const& args) {
-            OnFrameArrived(sender, args);
+        [this, gate, generation](
+            wgc::Direct3D11CaptureFramePool const& sender,
+            winrt::Windows::Foundation::IInspectable const& args) {
+            CallbackScope scope(gate, generation);
+            if (scope.Entered()) {
+                OnFrameArrived(sender, args);
+            }
         });
     m_handlerRegistered = true;
 
@@ -231,12 +275,25 @@ void CaptureSource::ApplyCursorSetting() noexcept {
     }
 }
 
-void CaptureSource::Stop() {
-    if (m_stopped.exchange(true)) {
-        return; // すでに停止済み
-    }
+uint64_t CaptureSource::ArmCallbacks() {
+    // 世代を進めてから受け付けを開始する。古い世代のラムダは、
+    // 受け付け再開後も世代不一致で弾かれる。
+    const uint64_t generation = m_callbackGate->generation.fetch_add(1) + 1;
+    m_callbackGate->accepting.store(true);
+    return generation;
+}
 
-    // コールバックが走っていても、この後はフレームを取り込まない。
+void CaptureSource::DisarmCallbacks() {
+    m_callbackGate->accepting.store(false);
+    m_callbackGate->generation.fetch_add(1);
+}
+
+void CaptureSource::TeardownCaptureSession() {
+    // 順序が要点: 先に受け付けを止めて新規入場を断ち、ハンドラを解除し、
+    // セッションとプールを閉じてから、実行中のコールバックの完了を待つ。
+    // この間ロック（m_mutex / m_frameMutex）は持たない。
+    DisarmCallbacks();
+
     if (m_framePool && m_handlerRegistered) {
         try {
             m_framePool.FrameArrived(m_frameArrivedToken);
@@ -244,21 +301,66 @@ void CaptureSource::Stop() {
         }
         m_handlerRegistered = false;
     }
+    if (m_item && m_itemClosedRegistered) {
+        try {
+            m_item.Closed(m_itemClosedToken);
+        } catch (...) {
+        }
+        m_itemClosedRegistered = false;
+    }
     if (m_session) {
         try {
             m_session.Close();
         } catch (...) {
         }
+        m_session = nullptr;
     }
     if (m_framePool) {
         try {
             m_framePool.Close();
         } catch (...) {
         }
+        m_framePool = nullptr;
     }
 
-    // 実行中のコールバックが終わるのを待つ（終わってからメンバを破棄する）
     WaitForCallbackIdle();
+}
+
+bool CaptureSource::IsTargetWindowAlive() const noexcept {
+    if (!m_target || !IsWindow(m_target)) {
+        return false;
+    }
+    if (m_processId == 0) {
+        return true; // 開始時にプロセス ID が取れなかった場合は照合できない
+    }
+    DWORD processId = 0;
+    GetWindowThreadProcessId(m_target, &processId);
+    return processId == m_processId;
+}
+
+bool CaptureSource::IsTargetMonitorAlive() const noexcept {
+    if (!m_monitor) {
+        return false;
+    }
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    return GetMonitorInfoW(m_monitor, &info) != FALSE;
+}
+
+void CaptureSource::OnItemClosed() {
+    // 対象のウィンドウが閉じられた／モニターが外れた。
+    // ここでは印を付けるだけにして、後始末は App の PruneClosedSources に任せる。
+    if (!m_closed.exchange(true)) {
+        DebugLog(L"キャプチャ対象が閉じられました: title=\"%s\"", m_title.c_str());
+    }
+}
+
+void CaptureSource::Stop() {
+    if (m_stopped.exchange(true)) {
+        return; // すでに停止済み
+    }
+
+    TeardownCaptureSession();
 
     wgc::Direct3D11CaptureFrame frameToClose{ nullptr };
     {
@@ -306,15 +408,27 @@ float CaptureSource::ContentAspect() const {
 }
 
 void CaptureSource::WaitForCallbackIdle() {
-    // 長く待ってもアプリを止めるだけなので、最大 200ms で諦める。
-    for (int i = 0; i < 100 && m_callbacksActive.load(std::memory_order_acquire) > 0; ++i) {
-        Sleep(2);
+    // 上限なしで待つ。途中で諦めると、実行中のコールバックが破棄済みの
+    // メンバへ触る窓が開いてしまうため。コールバック側の仕事は
+    // フレームの受け渡しだけで、こちらはロックを持たずに待つので、
+    // 通常はすぐ終わる。長引いた場合だけ切り分け用にログを出す。
+    const uint64_t startedTick = GetTickCount64();
+    uint64_t nextLogTick = startedTick + 1000;
+    while (m_callbackGate->active.load(std::memory_order_acquire) > 0) {
+        Sleep(1);
+        const uint64_t now = GetTickCount64();
+        if (now >= nextLogTick) {
+            DebugLog(
+                L"コールバックの完了待ちが長引いています (%llu ms): title=\"%s\"",
+                static_cast<unsigned long long>(now - startedTick),
+                m_title.c_str());
+            nextLogTick = now + 1000;
+        }
     }
 }
 
 void CaptureSource::OnFrameArrived(wgc::Direct3D11CaptureFramePool const& pool, winrt::Windows::Foundation::IInspectable const&) {
-    CallbackGuard guard(m_callbacksActive);
-
+    // 入場確認（ゲート）はラムダ側で済んでいる。
     // WinRT のイベントハンドラーから例外が外へ出るとプロセスごと落ちるので、ここで必ず受け止める。
     try {
         ProcessFrame(pool);
@@ -329,100 +443,128 @@ void CaptureSource::OnFrameArrived(wgc::Direct3D11CaptureFramePool const& pool, 
 }
 
 void CaptureSource::ProcessFrame(wgc::Direct3D11CaptureFramePool const& pool) {
-    if (m_stopped.load()) {
+    if (m_stopped.load() || m_closed.load()) {
         return;
     }
-    if (m_target && !IsWindow(m_target)) {
-        m_closed.store(true); // キャプチャ元のウィンドウが閉じられた
+    if (m_target && !IsTargetWindowAlive()) {
+        m_closed.store(true); // キャプチャ元のウィンドウが閉じられた（HWND 再利用も含む）
         return;
     }
 
-    const uint64_t arrived = m_framesArrived.fetch_add(1) + 1;
+    // コールバック同士を直列化する。フリースレッドのプールでは並行して
+    // 走りうるため、直列化しないと古いフレームが後から m_pending を
+    // 上書きする順序逆転が起きる。描画スレッドはこのロックを取らないので、
+    // フレームの受け渡し（m_mutex）やコピーを止めることはない。
+    std::unique_lock<std::mutex> frameLock(m_frameMutex);
 
+    // 閉じるフレームは集めておき、ロックを手放してから閉じる。
+    // Close は GraphicsCapture の内部で待たされることがあるため、
+    // ロックを持ったまま呼ぶと後続のコールバックや描画側と待ち合いになる。
+    std::vector<wgc::Direct3D11CaptureFrame> framesToClose;
+
+    // プールに溜まっているフレームを最新まで取り切る。1 枚だけ取ると、
+    // 描画が一瞬詰まったときに古い絵が数フレームぶん残ってしまう。
+    // TryGetNextFrame は古い順に返すので、最後に取れたものが最新になる。
+    // 途中のフレームは閉じてプールへ返す（Close はロックの外でまとめて行う）。
     wgc::Direct3D11CaptureFrame frame{ nullptr };
-    try {
-        frame = pool.TryGetNextFrame();
-    } catch (hresult_error const& error) {
-        if (arrived <= 3 || (arrived % 300) == 0) {
-            DebugLog(L"TryGetNextFrame 失敗: %s", DescribeError(error).c_str());
+    int contentWidth = 0;
+    int contentHeight = 0;
+    uint64_t arrived = m_framesArrived.load();
+    for (int drained = 0; drained < kMaxDrainFrames; ++drained) {
+        wgc::Direct3D11CaptureFrame next{ nullptr };
+        try {
+            next = pool.TryGetNextFrame();
+        } catch (hresult_error const& error) {
+            if (arrived <= 3 || (arrived % 300) == 0) {
+                DebugLog(L"TryGetNextFrame 失敗: %s", DescribeError(error).c_str());
+            }
+            break;
         }
-        return;
+        if (!next) {
+            break; // 取り切った
+        }
+        arrived = m_framesArrived.fetch_add(1) + 1;
+
+        const auto contentSize = next.ContentSize();
+        if (contentSize.Width <= 0 || contentSize.Height <= 0) {
+            framesToClose.push_back(next);
+            continue;
+        }
+
+        if (frame) {
+            framesToClose.push_back(frame); // 最新ではないので返却する
+        }
+        frame = next;
+        contentWidth = contentSize.Width;
+        contentHeight = contentSize.Height;
     }
     if (!frame) {
-        return;
-    }
-
-    const auto contentSize = frame.ContentSize();
-    if (contentSize.Width <= 0 || contentSize.Height <= 0) {
-        try {
-            frame.Close();
-        } catch (...) {
+        frameLock.unlock();
+        for (auto& stale : framesToClose) {
+            try {
+                stale.Close();
+            } catch (...) {
+            }
         }
         return;
     }
 
     const int poolWidth = m_poolWidth.load();
     const int poolHeight = m_poolHeight.load();
-    const bool sizeMismatch = (contentSize.Width != poolWidth || contentSize.Height != poolHeight);
+    const bool sizeMismatch = (contentWidth != poolWidth || contentHeight != poolHeight);
 
     if (sizeMismatch) {
         // ここ（GraphicsCapture.dll のコールバックスレッド）で Recreate を呼ぶと失敗する。
         // 「作り直しの依頼」を立てるだけにして、実際の Recreate は描画スレッドで行う。
         // フレーム自体は捨てずに使い、実際にコピーできる範囲だけを描く。
-        m_recreateWidth.store(contentSize.Width);
-        m_recreateHeight.store(contentSize.Height);
+        m_recreateWidth.store(contentWidth);
+        m_recreateHeight.store(contentHeight);
         m_recreateRequested.store(true);
 
         if (m_recreateFailures.load() == 0 && (arrived <= 3 || (arrived % 300) == 0)) {
             DebugLog(
                 L"映像サイズ %dx%d がプール %dx%d と不一致。描画スレッドで Recreate を依頼します。",
-                contentSize.Width, contentSize.Height, poolWidth, poolHeight);
+                contentWidth, contentHeight, poolWidth, poolHeight);
         }
     }
 
     // ロックの中では差し替えだけを行い、フレームの Close はロックの外で行う。
-    // Close は GraphicsCapture の内部で待たされることがあり、ロックを持ったまま
-    // 呼ぶと描画スレッド側（FinishTakenFrame）と待ち合いになって固まるため。
-    wgc::Direct3D11CaptureFrame frameToClose{ nullptr };
     bool dropNewFrame = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (m_stopped.load()) {
+        if (m_stopped.load() || m_closed.load()) {
             dropNewFrame = true;
         } else {
-            if (!m_pendingTaken) {
-                frameToClose = m_pending; // 描画されなかった古いフレームを返却
+            if (!m_pendingTaken && m_pending) {
+                framesToClose.push_back(m_pending); // 描画されなかった古いフレームを返却
             }
             // 取り出し中（コピー中）のフレームはここでは閉じない。
             // コピーが終わったときに FinishTakenFrame が閉じる。
             m_pending = frame;
             m_pendingTaken = false;
-            m_pendingContentWidth = contentSize.Width;
-            m_pendingContentHeight = contentSize.Height;
-            m_aspect = static_cast<float>(contentSize.Width) / static_cast<float>(contentSize.Height);
+            m_pendingContentWidth = contentWidth;
+            m_pendingContentHeight = contentHeight;
+            m_aspect = static_cast<float>(contentWidth) / static_cast<float>(contentHeight);
         }
     }
-    if (!dropNewFrame) {
+    if (dropNewFrame) {
+        framesToClose.push_back(frame);
+    } else {
         // ウォッチドッグ用に、最後にフレームを受け取った時刻を記録する。
         m_lastFrameTick.store(GetTickCount64());
     }
-    if (dropNewFrame) {
+
+    frameLock.unlock();
+    for (auto& stale : framesToClose) {
         try {
-            frame.Close();
-        } catch (...) {
-        }
-        return;
-    }
-    if (frameToClose) {
-        try {
-            frameToClose.Close();
+            stale.Close();
         } catch (...) {
         }
     }
 }
 
 void CaptureSource::HandleRecreateRequest() {
-    if (!m_recreateRequested.load() || m_stopped.load()) {
+    if (!m_recreateRequested.load() || m_stopped.load() || m_closed.load()) {
         return;
     }
     if (!m_framePool || !m_rtDevice) {
@@ -481,14 +623,22 @@ void CaptureSource::HandleRecreateRequest() {
 }
 
 void CaptureSource::HandleStallWatchdog() {
-    if (m_stopped.load()) {
-        return;
+    if (m_stopped.load() || m_closed.load()) {
+        return; // 閉じられた対象は作り直さない（App が待機へ移す）
     }
     if (m_target) {
-        if (!IsWindow(m_target)) {
-            return; // 閉じられたウィンドウは App::PruneClosedSources 側で取り除かれる
+        if (!IsTargetWindowAlive()) {
+            // 閉じられた、または HWND が別プロセスへ再利用された。
+            // 作り直すと別ウィンドウを映してしまうので、閉じた扱いにする。
+            m_closed.store(true);
+            return;
         }
-    } else if (!m_monitor) {
+    } else if (m_monitor) {
+        if (!IsTargetMonitorAlive()) {
+            m_closed.store(true); // モニターが外れた
+            return;
+        }
+    } else {
         return; // 対象が無い（開始前・停止後）
     }
 
@@ -534,7 +684,7 @@ void CaptureSource::HandleStallWatchdog() {
             m_title.c_str());
     } catch (hresult_error const& error) {
         DebugLog(L"キャプチャの作り直しに失敗: %s", DescribeError(error).c_str());
-        if (m_target && !IsWindow(m_target)) {
+        if ((m_target && !IsTargetWindowAlive()) || (m_monitor && !IsTargetMonitorAlive())) {
             m_closed.store(true);
         }
     } catch (...) {
@@ -545,30 +695,9 @@ void CaptureSource::HandleStallWatchdog() {
 void CaptureSource::RestartCaptureSession() {
     // 描画スレッドから呼ぶ。セッションとプールだけを破棄して作り直す。
     // Stop と違い、対象や最後にコピーしたテクスチャは残す。
-    if (m_framePool && m_handlerRegistered) {
-        try {
-            m_framePool.FrameArrived(m_frameArrivedToken);
-        } catch (...) {
-        }
-        m_handlerRegistered = false;
-    }
-    if (m_session) {
-        try {
-            m_session.Close();
-        } catch (...) {
-        }
-        m_session = nullptr;
-    }
-    if (m_framePool) {
-        try {
-            m_framePool.Close();
-        } catch (...) {
-        }
-        m_framePool = nullptr;
-    }
-
-    // 実行中のコールバックが終わるのを待ってから作り直す。
-    WaitForCallbackIdle();
+    // 後始末の順序は Stop と共通（TeardownCaptureSession）。
+    // 世代が進むので、旧プールから遅れて届くコールバックは弾かれる。
+    TeardownCaptureSession();
 
     // 旧プールのフレームはもう使えないので pending を空にする（Close はロックの外）。
     wgc::Direct3D11CaptureFrame frameToClose{ nullptr };
@@ -592,6 +721,12 @@ void CaptureSource::RestartCaptureSession() {
     m_nextRecreateAttemptTick = 0;
 
     // アイテムから作り直す（アイテム側が古くなっている可能性もあるため）。
+    // 作り直しの直前にも対象を照合する。HWND が再利用されていたら
+    // 別ウィンドウを映してしまうので、閉じた扱いにして失敗させる。
+    if ((m_target && !IsTargetWindowAlive()) || (m_monitor && !IsTargetMonitorAlive())) {
+        m_closed.store(true);
+        throw hresult_error(E_HANDLE, L"キャプチャ対象が閉じられています。");
+    }
     auto interop = get_activation_factory<wgc::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
     if (m_target) {
         check_hresult(interop->CreateForWindow(

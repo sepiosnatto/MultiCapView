@@ -32,6 +32,18 @@ public:
     void Resize(UINT width, UINT height);
 
     bool IsValid() const noexcept { return m_swapChain != nullptr; }
+
+    // GPU デバイスが失われたか（ドライバのリセット・GPU の取り外し等）。
+    // Present / ResizeBuffers の失敗、または BeginFrame での
+    // GetDeviceRemovedReason で検知し、一度立ったら戻らない
+    // （失われたデバイスは復活しないため。Initialize し直すと消える）。
+    // 立っている間 BeginFrame は false を返し、EndFrame は Present せずに
+    // 理由の HRESULT を返す。App 側はこれを見て、通知の表示や
+    // デバイスの作り直し（Shutdown → Initialize → ソースの開き直し）を行う。
+    bool IsDeviceRemoved() const noexcept { return m_deviceRemoved; }
+    // 失われた理由（DXGI_ERROR_DEVICE_REMOVED 等）。失われていなければ S_OK。
+    HRESULT DeviceRemovedReason() const noexcept { return m_deviceRemovedReason; }
+
     bool BeginFrame(float r, float g, float b, float a);
     // uv はテクスチャに対する正規化矩形（0.0 - 1.0）。トリミング（クロップ）に使う。
     void DrawTexture(
@@ -62,6 +74,9 @@ private:
     bool CreatePipeline();
     bool CreateRenderTarget();
     void ReleaseRenderTarget();
+    // HRESULT がデバイス消失系なら印を付けて true を返す。
+    // 理由は GetDeviceRemovedReason で取り直す（Present の戻り値より正確なため）。
+    bool NotePossibleDeviceRemoval(HRESULT hr) noexcept;
 
     void UpdateRectConstant(RectF const& dest, RectF const& uv);
     void UpdateColorConstant(float const color[4]);
@@ -97,6 +112,8 @@ private:
     UINT m_width = 0;
     UINT m_height = 0;
     ScaleMode m_scaleMode = ScaleMode::Bilinear;
+    bool m_deviceRemoved = false;
+    HRESULT m_deviceRemovedReason = S_OK;
 };
 
 } // namespace mcv

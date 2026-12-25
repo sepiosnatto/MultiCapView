@@ -326,6 +326,7 @@ HRESULT SafeGetRuntimeClassName(::IInspectable* inspectable, HSTRING* name) noex
 
 // 取得できたオブジェクトが本当に想定したクラス・インターフェースか確かめる。
 // （Windows の更新で IID が変わっていたら、違う vtable を叩かないように使うのをやめる）
+// 確かめられなかった場合も合格にはしない。クラス名と既知の IID の両方を確認できたときだけ使う。
 bool VerifyFactory(::IUnknown* unknown) {
     if (!unknown) {
         return false;
@@ -333,35 +334,47 @@ bool VerifyFactory(::IUnknown* unknown) {
     auto* inspectable = static_cast<::IInspectable*>(unknown);
 
     HSTRING rawName = nullptr;
-    if (SUCCEEDED(SafeGetRuntimeClassName(inspectable, &rawName)) && rawName) {
+    const HRESULT nameResult = SafeGetRuntimeClassName(inspectable, &rawName);
+    std::wstring className;
+    if (SUCCEEDED(nameResult) && rawName) {
         UINT32 length = 0;
         const wchar_t* raw = WindowsGetStringRawBuffer(rawName, &length);
-        std::wstring className;
         if (raw && length > 0) {
             className.assign(raw, length);
         }
+    }
+    if (rawName) {
         WindowsDeleteString(rawName);
-        if (!className.empty() && _wcsicmp(className.c_str(), kActivatableClass) != 0) {
-            RouteLog(L"想定と違うクラスが返ってきました: %s", className.c_str());
-            return false;
-        }
+    }
+    if (FAILED(nameResult) || className.empty() ||
+        _wcsicmp(className.c_str(), kActivatableClass) != 0) {
+        RouteLog(
+            L"ランタイムクラス名を確認できませんでした（%s / %s）。出力先は切り替えません",
+            className.empty() ? L"(空)" : className.c_str(),
+            HresultText(nameResult).c_str());
+        return false;
     }
 
     ULONG count = 0;
     IID* iids = nullptr;
-    if (SUCCEEDED(SafeGetIids(inspectable, &count, &iids)) && iids != nullptr) {
-        bool known = false;
+    const HRESULT iidsResult = SafeGetIids(inspectable, &count, &iids);
+    bool known = false;
+    if (SUCCEEDED(iidsResult) && iids != nullptr) {
         for (ULONG i = 0; i < count; ++i) {
             if (IsEqualGUID(iids[i], kIidFor21H2) || IsEqualGUID(iids[i], kIidForDownlevel)) {
                 known = true;
                 break;
             }
         }
+    }
+    if (iids != nullptr) {
         CoTaskMemFree(iids);
-        if (!known) {
-            RouteLog(L"既知の IID が見つかりませんでした（この Windows では出力先を切り替えません）");
-            return false;
-        }
+    }
+    if (FAILED(iidsResult) || !known) {
+        RouteLog(
+            L"既知の IID を確認できませんでした（%s）。この Windows では出力先を切り替えません",
+            HresultText(iidsResult).c_str());
+        return false;
     }
     return true;
 }
@@ -438,9 +451,18 @@ AudioRouteController::~AudioRouteController() {
     }
 }
 
+void AudioRouteController::DisableFactory(std::wstring reason) {
+    m_factoryAvailable = false;
+    if (!reason.empty()) {
+        m_factoryReason = std::move(reason);
+    }
+    RouteLog(L"アプリごとの出力先の切り替えを無効化しました: %s", m_factoryReason.c_str());
+}
+
 void* AudioRouteController::EnsureFactory() {
     if (m_factoryChecked) {
-        return m_factory;
+        // 無効化済みなら、オブジェクトが残っていても二度と渡さない。
+        return m_factoryAvailable ? m_factory : nullptr;
     }
     m_factoryChecked = true;
 
@@ -502,7 +524,8 @@ bool AudioRouteController::ReadEndpoints(
     error.clear();
 
     auto* factory = static_cast<IAudioPolicyConfigFactory*>(factoryPtr);
-    if (!factory) {
+    // 無効化済みなら、呼び出し側が古いポインタを持っていても触らない。
+    if (!factory || (m_factoryChecked && !m_factoryAvailable)) {
         error = m_factoryReason.empty() ? L"出力先を切り替えられません" : m_factoryReason;
         return false;
     }
@@ -522,9 +545,9 @@ bool AudioRouteController::ReadEndpoints(
             SafeGetPersistedDefaultAudioEndpoint(factory, processId, kFlowRender, target.role, &raw);
         if (hr == E_UNEXPECTED) {
             // vtable が想定と違う可能性がある: これ以上触らない
-            m_factoryAvailable = false;
             error = L"Windows の内部インターフェースを呼び出せませんでした";
             RouteLog(L"GetPersistedDefaultAudioEndpoint で例外を捕まえました（vtable が想定と違う可能性）");
+            DisableFactory(error);
             if (raw) {
                 WindowsDeleteString(raw);
             }
@@ -561,7 +584,9 @@ bool AudioRouteController::ApplyEndpoints(
     error.clear();
 
     auto* factory = static_cast<IAudioPolicyConfigFactory*>(factoryPtr);
-    if (!factory) {
+    // 無効化済みなら、呼び出し側が古いポインタを持っていても触らない
+    // （SetTarget のループ途中で無効化された場合も、残りの分はここで止まる）。
+    if (!factory || (m_factoryChecked && !m_factoryAvailable)) {
         error = m_factoryReason.empty() ? L"出力先を切り替えられません" : m_factoryReason;
         return false;
     }
@@ -593,9 +618,9 @@ bool AudioRouteController::ApplyEndpoints(
         }
 
         if (hr == E_UNEXPECTED) {
-            m_factoryAvailable = false;
             error = L"Windows の内部インターフェースを呼び出せませんでした";
             RouteLog(L"SetPersistedDefaultAudioEndpoint で例外を捕まえました（vtable が想定と違う可能性）");
+            DisableFactory(error);
             return false;
         }
         if (SUCCEEDED(hr)) {
@@ -840,7 +865,7 @@ bool AudioRouteController::IsRedirected(DWORD processId) const {
 }
 
 bool AudioRouteController::IsAvailable() {
-    return EnsureFactory() != nullptr;
+    return EnsureFactory() != nullptr && m_factoryAvailable;
 }
 
 // ---------------------------------------------------------------------------

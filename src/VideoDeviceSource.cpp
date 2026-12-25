@@ -200,7 +200,9 @@ size_t ShowVideoDevicePickerMenu(HWND owner, std::vector<VideoDeviceEntry> const
 // ---------------------------------------------------------------------------
 // DirectShow のストリーミングスレッドから BufferCB が呼ばれる。ここでは重い処理をせず
 // （1 枚のコピーだけ）、描画は描画スレッドに任せる。Stop 中に呼ばれても安全なように
-// Detach で owner を外せるようにしてある。
+// Detach で owner を外せるようにしてある。Detach だけでは「owner を読み取った直後の
+// 実行中コールバック」が残るため、実行中カウンタも持ち、CloseGraph が
+// Detach の後に完了を待ってから参照を手放す（CaptureSource のゲートと同じ考え方）。
 class VideoDeviceSource::GrabberCallback final : public ISampleGrabberCB {
 public:
     explicit GrabberCallback(VideoDeviceSource* owner) noexcept
@@ -210,6 +212,14 @@ public:
     GrabberCallback& operator=(GrabberCallback const&) = delete;
 
     void Detach() noexcept { m_owner.store(nullptr, std::memory_order_release); }
+
+    // 実行中の BufferCB が終わるのを待つ。Detach の後に呼ぶこと
+    // （新しい入場は owner が nullptr なので即座に抜ける）。
+    void WaitForIdle() noexcept {
+        while (m_active.load(std::memory_order_acquire) > 0) {
+            Sleep(1);
+        }
+    }
 
     // IUnknown
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** object) override {
@@ -241,15 +251,19 @@ public:
     HRESULT STDMETHODCALLTYPE SampleCB(double, IMediaSample*) override { return S_OK; }
 
     HRESULT STDMETHODCALLTYPE BufferCB(double, BYTE* buffer, long length) override {
+        // 先に実行中カウンタを増やしてから owner を読む。CloseGraph は
+        // Detach（owner = nullptr）の後にカウンタが 0 になるのを待つので、
+        // owner へ触るコールバックが残ったまま後始末が進むことはない。
+        m_active.fetch_add(1, std::memory_order_acq_rel);
         VideoDeviceSource* owner = m_owner.load(std::memory_order_acquire);
-        if (owner == nullptr) {
-            return S_OK;
+        if (owner != nullptr) {
+            try {
+                owner->OnVideoBuffer(buffer, length);
+            } catch (...) {
+                // 例外を DirectShow のスレッドへ漏らさない
+            }
         }
-        try {
-            owner->OnVideoBuffer(buffer, length);
-        } catch (...) {
-            // 例外を DirectShow のスレッドへ漏らさない
-        }
+        m_active.fetch_sub(1, std::memory_order_acq_rel);
         return S_OK;
     }
 
@@ -257,6 +271,7 @@ private:
     ~GrabberCallback() = default;
 
     std::atomic<VideoDeviceSource*> m_owner;
+    std::atomic<int> m_active{ 0 };
     LONG m_refCount = 1;
 };
 
@@ -902,11 +917,15 @@ void VideoDeviceSource::CloseGraph() {
         m_grabber->SetCallback(nullptr, 1); // これ以上コールバックを呼ばせない
     }
     if (m_callbackRaw != nullptr) {
-        m_callbackRaw->Detach();
-        m_callbackRaw = nullptr;
+        m_callbackRaw->Detach(); // 実行中でも owner へは触らせない
     }
     if (m_control) {
         m_control->Stop(); // ストリーミングスレッドが止まるまで待つ
+    }
+    if (m_callbackRaw != nullptr) {
+        // 参照を手放す前に、実行中の BufferCB が終わるのを待つ。
+        m_callbackRaw->WaitForIdle();
+        m_callbackRaw = nullptr;
     }
 
     m_callback = nullptr;

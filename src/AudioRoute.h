@@ -103,7 +103,13 @@ private:
     };
 
     // 非公開インターフェースを用意する（初回だけ。使えなければ nullptr）。
+    // 一度無効化したら（DisableFactory）、以降は nullptr を返し続ける。
     void* EnsureFactory(); // 実体は IAudioPolicyConfigFactory*
+
+    // 非公開インターフェースの呼び出しで例外を捕まえたときなど、これ以上触らないと決める。
+    // オブジェクト自体はデストラクタまで保持する（呼び出し側が持っている生ポインタを
+    // 解放済みにしないため）。以降の EnsureFactory / ReadEndpoints / ApplyEndpoints は失敗する。
+    void DisableFactory(std::wstring reason);
 
     bool ApplyEndpoints(void* factory, DWORD processId, Endpoints const& values, std::wstring& error);
     bool ReadEndpoints(void* factory, DWORD processId, Endpoints& values, std::wstring& error);

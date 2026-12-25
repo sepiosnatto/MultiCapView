@@ -13,6 +13,20 @@ namespace wgc = winrt::Windows::Graphics::Capture;
 namespace wgdd = winrt::Windows::Graphics::DirectX::Direct3D11;
 namespace wgdx = winrt::Windows::Graphics::DirectX;
 
+// FrameArrived / Closed コールバックの寿命を守る共有状態。
+// コールバックのラムダは this だけでなくこのゲートの shared_ptr も持ち、
+// 「いまの世代で受け付け中か」を確認してからでないと this に触らない。
+// Stop / 作り直し側は先に受け付けを止めて世代を進め、実行中のコールバックが
+// 0 になるのを待ってからメンバを破棄・差し替える。これで、解除直後に
+// 遅れて届いたコールバックや、作り直し前の古いプールからのコールバックが
+// 解放済み・差し替え済みの状態へ触る窓が閉じる（ゲート自体はラムダが
+// shared_ptr で生かしておくので、CaptureSource の破棄後でも安全に弾ける）。
+struct CaptureCallbackGate {
+    std::atomic<bool> accepting{ false };
+    std::atomic<uint64_t> generation{ 0 };
+    std::atomic<int> active{ 0 }; // 実行中（入場済み）のコールバックの数
+};
+
 class CaptureSource final : public ICaptureSource {
 public:
     CaptureSource() = default;
@@ -72,7 +86,33 @@ private:
 
     void OnFrameArrived(wgc::Direct3D11CaptureFramePool const& pool, winrt::Windows::Foundation::IInspectable const& args);
     void ProcessFrame(wgc::Direct3D11CaptureFramePool const& pool);
+    // キャプチャ対象が閉じられた（GraphicsCaptureItem.Closed）。
+    // ここでは IsClosed() を立てるだけにし、Stop は呼ばない
+    // （Stop は実行中コールバックの完了を待つので、自分で呼ぶと待ち合いになる。
+    // 実際の後始末は App が IsClosed() を見て Stop する）。
+    void OnItemClosed();
+
+    // コールバックの受け付け開始 / 停止。Arm は新しい世代番号を返し、
+    // ラムダはその番号を持って入場する。Disarm で世代を進めると、
+    // 解除済みの古いラムダは（作り直しで受け付けを再開した後でも）弾かれる。
+    uint64_t ArmCallbacks();
+    void DisarmCallbacks();
+    // セッションとプールの後始末（Stop と作り直しで共通）。
+    // 順序は「受け付け停止 → ハンドラ解除 → セッション / プールを閉じる →
+    // 実行中コールバックの完了待ち」で統一する。完了待ちに上限は設けない
+    // （途中で諦めると解放済みアクセスの窓が開くため。待つ間はロックを
+    // 持たないので、コールバック側が進めなくなることはない）。
+    void TeardownCaptureSession();
     void WaitForCallbackIdle();
+
+    // 対象ウィンドウが「開始時と同じウィンドウ」として生きているか。
+    // IsWindow だけでは、閉じた直後に HWND が別プロセスのウィンドウへ
+    // 再利用された場合に生きていると誤認するので、プロセス ID まで照合する
+    // （同じプロセス内での再利用はこれでは見分けられない。その場合は
+    // GraphicsCaptureItem.Closed が閉じたことを知らせる）。
+    bool IsTargetWindowAlive() const noexcept;
+    // 対象モニターがまだ存在するか（切断されると GetMonitorInfo が失敗する）。
+    bool IsTargetMonitorAlive() const noexcept;
 
     // 描画スレッドから呼ぶ。受け取ったフレームを自前のテクスチャへコピーして SRV を返す。
     // m_pending の取り出しは短いロックで済ませ、D3D のコピーはロックの外で行う
@@ -110,6 +150,15 @@ private:
     std::wstring m_title;
     winrt::event_token m_frameArrivedToken{};
     bool m_handlerRegistered = false;
+    winrt::event_token m_itemClosedToken{};
+    bool m_itemClosedRegistered = false;
+
+    // コールバックの寿命管理（CaptureCallbackGate の説明を参照）。
+    std::shared_ptr<CaptureCallbackGate> m_callbackGate = std::make_shared<CaptureCallbackGate>();
+    // FrameArrived コールバック同士を直列化する。フリースレッドのプールでは
+    // コールバックが並行して走りうるため、直列化しないと「古いフレームを
+    // 取ったコールバックが後から m_pending を上書きする」順序逆転が起きる。
+    std::mutex m_frameMutex;
 
     // フレームプールのサーフェスサイズ。コールバックスレッドからも読むので atomic。
     std::atomic<int> m_poolWidth{ 0 };
@@ -157,10 +206,10 @@ private:
     uint64_t m_acquireCalls = 0;
 
     std::atomic<bool> m_stopped{ false };
+    // 対象が閉じられた・モニターが外れた等で、もう映像が取れない状態。
+    // GraphicsCaptureItem.Closed、フレーム受信時の対象確認、ウォッチドッグの
+    // 対象確認のどれかで立つ。App は IsClosed() を見て待機へ移す。
     std::atomic<bool> m_closed{ false };
-
-    // 実行中の FrameArrived コールバックの数。Stop 時にこれが 0 になるのを待ってから破棄する。
-    std::atomic<int> m_callbacksActive{ 0 };
 };
 
 } // namespace mcv

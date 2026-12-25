@@ -38,7 +38,15 @@ public:
     // 既定の出力デバイスを開いてミックス用スレッドを開始する。
     bool Start();
     void Stop();
+    // 出力デバイスが今使えるか。デバイス無効化・既定デバイス変更で使えなくなると
+    // false になり、内部で既定デバイスを開き直して復旧すると true に戻る
+    // （その間の理由は LastError、復旧の検知は OutputGeneration）。
     bool IsRunning() const;
+
+    // 出力を開くたびに増える世代（最初の開始で 1）。値が変わったら出力が
+    // 開き直されたということなので、必要なら OutputFormat を読み直す
+    // （形式が変わっていたら、ソースの音声を ON し直すと変換先が揃う）。
+    uint64_t OutputGeneration() const;
 
     // 指定したプロセスの音声を取り込む。同じプロセス ID を複数回呼ぶと 1 本のキャプチャを共有する。
     // 戻り値は RemoveSource に渡す ID（0 は失敗）。
@@ -82,9 +90,12 @@ public:
 
     void RemoveSource(uint64_t id);
     void RemoveAllSources();
-    // キャプチャが生きているか（アプリが閉じる・デバイスが抜けるなどで取れなくなったときに false）。
+    // キャプチャが生きているか（アプリが閉じる・デバイスが抜けるなどで取れなくなったときに false。
+    // 映像と同じグラフの受け口は、PCM が 3 秒以上届かないと false）。
+    // 死んだキャプチャは、次に AddSource / AddInputSource したときに作り直される。
     bool IsSourceActive(uint64_t id) const;
 
+    // 最後の出力まわりの失敗理由（開始失敗・デバイス無効化など）。復旧したら空になる。
     std::wstring LastError() const;
 
 private:

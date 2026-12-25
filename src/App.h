@@ -86,6 +86,10 @@ private:
         // 二重音防止で、このソースのアプリの出力先を仮想デバイスへ逃がしているか。
         // （逃がしたときだけ、音声 OFF / 削除で元に戻す）
         bool audioOutputRouted = false;
+        // 逃がした相手のプロセス ID。戻すときに capture 経由で引き直すと、
+        // ウィンドウが閉じた後などに ID が取れず、戻し損ねたまま印だけ消えてしまうため、
+        // 逃がした時点の ID をここに覚えておく（0 なら逃がしていない）。
+        DWORD audioRoutedProcessId = 0;
 
         // マウスカーソルを映像に含めるか（ウィンドウ / 画面全体のソースだけ。既定は含めない）。
         // 待機中でもこの値を保ち、接続したときに反映する。
@@ -139,6 +143,11 @@ private:
     void OnDestroy();
 
     void Render();
+    // GPU デバイス消失を一度だけ知らせる（再構築はせず、起動し直しを促す）。
+    void NotifyDeviceRemovedOnce();
+    // 音声出力の喪失・復旧（AudioMixer::IsRunning / OutputGeneration の遷移）を
+    // フレームループで見て、ログとタイトル表示で知らせる。
+    void PollAudioOutputState();
     // モーダルループ（Win32 メニュー操作中・ウィンドウの移動／リサイズ中）でも
     // 映像を止めないために、タイマーから 1 フレーム分だけ進める。
     void RenderModalFrame();
@@ -157,6 +166,9 @@ private:
     void ResetDrag();
     // 位置・サイズ・トリミング・音量を別の SourceItem へ引き継ぐ（差し替え用）。
     static void CopySourceLayout(SourceItem const& from, SourceItem& to);
+    // 復元情報（restoreKind と種別ごとの手がかり）を別の SourceItem へ引き継ぐ（差し替え用）。
+    // 種別を変えたときにこれを引き継がないと、切断後に古い種別・古い相手へ再接続してしまう。
+    static void CopyRestoreInfo(SourceItem const& from, SourceItem& to);
 
     // ソースの生成（キャプチャ開始まで）。失敗したら理由を出して false を返す。
     // quiet が true のときはダイアログを出さない（復元・自動再接続のとき）。
@@ -277,7 +289,8 @@ private:
     // 二重音防止: ウィンドウのソースの音声を ON にしたとき、そのアプリの Windows の出力先を
     // メニュー「音声」で選んだ退避先（VB-Cable の CABLE Input など）へ逃がす。
     // 音声 OFF / ソース削除 / 終了のときに元へ戻す（stop 側は StopSourceAudio が行う）。
-    void RouteSourceAudioOutput(SourceItem& item);
+    // quiet … 復元・自動再接続のときは、失敗してもダイアログを出さない（ログだけ）。
+    void RouteSourceAudioOutput(SourceItem& item, bool quiet = false);
     void UnrouteSourceAudioOutput(SourceItem& item);
     void ChooseAudioRouteDestination(std::wstring deviceId, std::wstring friendlyName);
     void FillAudioRouteMenu(HMENU menu);
@@ -318,6 +331,10 @@ private:
     // ImGui（右クリックメニュー・音量パネル・ソースプロパティ。入力を消化するため毎フレーム回す）
     bool InitImGui();
     void ShutdownImGui();
+    // ImGui が使えない状態でパネルを開こうとしたときに、その旨を知らせる。
+    // （開く要求だけ立ててしまうと、表示されないパネルが「開いている」扱いのまま残り、
+    //   キー入力が恒久的に効かなくなるため、要求を立てる前にここで止める）
+    void NotifyImGuiUnavailable();
     // ImGui のポップアップやパネルがマウスを持っているか（true ならキャンバスを操作しない）
     bool IsImGuiCapturingMouse() const;
     void BuildContextMenuPopup();
@@ -430,6 +447,25 @@ private:
 
     HINSTANCE m_instance = nullptr;
     HWND m_hwnd = nullptr;
+    // 単一インスタンス制御用の名前付き Mutex（プロセスの生存中ずっと保持する）。
+    // 二重起動した側は保持せず、既存ウィンドウを前面に出して終了する。
+    HANDLE m_singleInstanceMutex = nullptr;
+    // 二重音防止の退避に失敗したことを、今回の起動で一度知らせたか
+    // （音声を ON にするたびにダイアログを出さないための印）。
+    bool m_audioRouteFailureNotified = false;
+    // GPU デバイス消失を知らせたか（一度だけダイアログを出すための印）。
+    bool m_deviceRemovedNotified = false;
+    // 音声出力の状態遷移の検知用（PollAudioOutputState が前回値と比べる）。
+    // m_audioStateKnown は、起動直後の開始失敗を「喪失」と誤認しないための基準取得済み印。
+    bool m_audioStateKnown = false;
+    bool m_audioWasRunning = false;
+    // いま音声出力が止まっていて再接続中か（タイトル表示に使う）。
+    bool m_audioOutputLost = false;
+    uint64_t m_audioOutputGeneration = 0;
+    // 前回確認した出力形式（復旧時に形式が変わったかを見るためだけに持つ。
+    // 実際に使う側は開くたびに OutputFormat を読み直している）。
+    WORD m_audioOutputChannels = 0;
+    DWORD m_audioOutputSampleRate = 0;
     Renderer m_renderer;
     winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice m_rtDevice{ nullptr };
     AudioMixer m_audio;

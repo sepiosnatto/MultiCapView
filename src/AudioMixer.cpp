@@ -181,6 +181,9 @@ struct PcmConversion {
     WORD sourceChannels = 0;
     DWORD sourceRate = 0;
     WORD sourceBytesPerSample = 2;
+    // 変換先（ミキサー出力）の形式。出力デバイスが変わって形式が変わったら作り直す判定に使う。
+    WORD targetChannels = 0;
+    DWORD targetRate = 0;
     bool needsConvert = false;
     double step = 1.0;   // 出力 1 サンプルあたりに進む入力位置（srcRate / dstRate）
     double srcPos = 0.0; // 次のパケットへ繰り越す端数
@@ -201,6 +204,8 @@ void ConfigurePcmConversion(
     conversion.sourceChannels = channels;
     conversion.sourceRate = rate;
     conversion.sourceBytesPerSample = bytesPerSample;
+    conversion.targetChannels = targetChannels;
+    conversion.targetRate = targetRate;
     conversion.needsConvert = (channels != targetChannels) || (rate != targetRate);
     conversion.step = (rate > 0 && targetRate > 0)
         ? static_cast<double>(rate) / static_cast<double>(targetRate)
@@ -427,7 +432,11 @@ public:
     }
 
     bool IsRunning() const noexcept { return m_running.load(); }
-    std::wstring const& Error() const noexcept { return m_error; }
+    // 開始失敗・対象プロセス終了・デバイス無効化の理由（キャプチャスレッドが後から書くこともある）。
+    std::wstring Error() const {
+        std::lock_guard<std::mutex> lock(m_initMutex);
+        return m_error;
+    }
     SampleRing& Ring() noexcept { return m_ring; }
 
     // ソースごとの音量（0.0 - 1.0）。ミックススレッドが MixInto の gain として読む。
@@ -486,7 +495,28 @@ private:
         m_initCv.notify_all();
     }
 
+    // 開始後にキャプチャが死んだ理由を残す（IsSourceActive が false になる理由の手がかり）。
+    void SetError(std::wstring message) {
+        std::lock_guard<std::mutex> lock(m_initMutex);
+        m_error = std::move(message);
+    }
+
     HRESULT InitializeStream() {
+        // 対象プロセスの終了を検知するためのハンドル。開けなくてもキャプチャ自体は試みる
+        // （その場合はパケット取得の失敗でだけ死んだことに気付く）。
+        // ハンドルを持っている間はプロセス ID が再利用されても別プロセスと取り違えない。
+        m_processHandle = OpenProcess(
+            SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, m_processId);
+        if (m_processHandle == nullptr) {
+            AudioLog(
+                L"対象プロセスの終了監視用ハンドルを開けませんでした: pid=%lu（%lu）",
+                static_cast<unsigned long>(m_processId),
+                static_cast<unsigned long>(GetLastError()));
+        } else if (WaitForSingleObject(m_processHandle, 0) == WAIT_OBJECT_0) {
+            // すでに終了しているプロセスの音は取れない（生きている扱いにしない）。
+            return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+        }
+
         // 1) プロセスループバックの音声クライアントを有効化する。
         AUDIOCLIENT_ACTIVATION_PARAMS activationParams{};
         activationParams.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
@@ -593,36 +623,66 @@ private:
             CloseHandle(m_sampleEvent);
             m_sampleEvent = nullptr;
         }
+        if (m_processHandle) {
+            CloseHandle(m_processHandle);
+            m_processHandle = nullptr;
+        }
         m_ring.Clear();
     }
 
     void CaptureLoop() {
         while (!m_stop.load()) {
             // 音が鳴っていない間はパケットが来ないので、タイムアウト付きで待つ。
-            const DWORD waitResult = WaitForSingleObject(m_sampleEvent, 20);
+            // 対象プロセスの終了も一緒に待つ（終了したら「生きている」扱いをやめる）。
+            HANDLE handles[2] = { m_sampleEvent, m_processHandle };
+            const DWORD handleCount = (m_processHandle != nullptr) ? 2 : 1;
+            const DWORD waitResult =
+                WaitForMultipleObjects(handleCount, handles, FALSE, 20);
             if (waitResult == WAIT_FAILED) {
                 AudioLog(L"音声キャプチャの待機に失敗: pid=%lu", static_cast<unsigned long>(m_processId));
+                SetError(L"音声キャプチャの待機に失敗しました。");
+                return;
+            }
+            if (m_processHandle != nullptr && waitResult == WAIT_OBJECT_0 + 1) {
+                AudioLog(L"対象プロセスが終了しました: pid=%lu", static_cast<unsigned long>(m_processId));
+                SetError(L"対象のアプリが終了しました。");
                 return;
             }
             if (waitResult == WAIT_OBJECT_0) {
-                DrainPackets();
+                const HRESULT hr = DrainPackets();
+                if (FAILED(hr)) {
+                    // デバイス無効化などで取れなくなった。無言で回し続けず、死んだものとして終わる
+                    // （IsRunning が false になり、次に音声を ON にしたときに作り直される）。
+                    AudioLog(
+                        L"音声キャプチャのパケット取得に失敗: pid=%lu（%s）",
+                        static_cast<unsigned long>(m_processId),
+                        FormatHresult(hr).c_str());
+                    SetError(L"このソースの音声を取得できなくなりました（" + FormatHresult(hr) + L"）");
+                    return;
+                }
             }
         }
     }
 
-    void DrainPackets() {
+    HRESULT DrainPackets() {
         // 仮想デバイス自体はバッファを持たないので、起きたら溜まっているぶんを全部読む。
         for (int guard = 0; guard < 128; ++guard) {
             UINT32 packetFrames = 0;
-            if (FAILED(m_capture->GetNextPacketSize(&packetFrames)) || packetFrames == 0) {
-                return;
+            const HRESULT packetResult = m_capture->GetNextPacketSize(&packetFrames);
+            if (FAILED(packetResult)) {
+                return packetResult;
+            }
+            if (packetFrames == 0) {
+                return S_OK;
             }
 
             BYTE* data = nullptr;
             UINT32 frames = 0;
             DWORD flags = 0;
-            if (FAILED(m_capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr))) {
-                return;
+            const HRESULT bufferResult =
+                m_capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr);
+            if (FAILED(bufferResult)) {
+                return bufferResult;
             }
 
             if (frames > 0) {
@@ -639,8 +699,12 @@ private:
                 m_ring.Push(m_scratch.data(), m_scratch.size());
             }
 
-            m_capture->ReleaseBuffer(frames);
+            const HRESULT releaseResult = m_capture->ReleaseBuffer(frames);
+            if (FAILED(releaseResult)) {
+                return releaseResult;
+            }
         }
+        return S_OK;
     }
 
     DWORD m_processId = 0;
@@ -654,13 +718,14 @@ private:
     std::atomic<bool> m_running{ false };
     std::atomic<bool> m_ready{ false };
     std::atomic<float> m_volume{ 1.0f };
-    std::mutex m_initMutex;
+    mutable std::mutex m_initMutex; // m_error の読み書き（Error() は const）
     std::condition_variable m_initCv;
     std::wstring m_error;
 
     winrt::com_ptr<IAudioClient> m_client;
     winrt::com_ptr<IAudioCaptureClient> m_capture;
     HANDLE m_sampleEvent = nullptr;
+    HANDLE m_processHandle = nullptr; // 対象プロセスの終了監視用（開けなければ nullptr）
     std::vector<float> m_scratch;
 };
 
@@ -677,6 +742,26 @@ private:
 // フォーマット（出力デバイスと同じチャンネル数・サンプリング周波数の float インターリーブ）
 // へ変換して同じリングへ積む（出力側の WASAPI ミキサーはそのまま使える）。
 class InputCapture {
+private:
+    // BufferCB（DirectShow のストリーミングスレッド）と Detach 側で共有する状態。
+    //
+    // 以前は atomic な owner ポインタだけだったため、「BufferCB が owner を読み取った直後に
+    // Detach と解放が進み、解放済みの InputCapture を触る」窓があった。
+    // ここでは owner の読み取りから OnAudioBuffer の完了まで mutex を保持し、
+    // Detach は同じ mutex を取ってから owner を外す。つまり Detach が返った時点で
+    // 実行中の BufferCB は無く、以降の BufferCB は owner==nullptr で何もしない。
+    // 状態自体は shared_ptr でコールバック側にも持たせるので、InputCapture が
+    // 先に消えても BufferCB が触るのはこの状態だけになる。
+    struct CallbackState {
+        std::mutex mutex;
+        InputCapture* owner = nullptr;
+
+        void Detach() {
+            std::lock_guard<std::mutex> lock(mutex);
+            owner = nullptr;
+        }
+    };
+
 public:
     InputCapture(std::wstring devicePath, WAVEFORMATEX const& targetFormat)
         : m_devicePath(std::move(devicePath))
@@ -687,12 +772,22 @@ public:
             static_cast<size_t>(m_targetRate) * static_cast<size_t>(m_targetChannels) * 2);
     }
 
-    ~InputCapture() { Stop(); }
+    ~InputCapture() {
+        Stop();
+        // 同居モードのまま消される場合も、コールバックとフィルタを外してから消える
+        // （BufferCB が解放済みの this を触らないように）。
+        DetachGraph();
+    }
 
     InputCapture(InputCapture const&) = delete;
     InputCapture& operator=(InputCapture const&) = delete;
 
     bool Start(DWORD timeoutMs) {
+        if (m_thread.joinable() || m_externalMode) {
+            std::lock_guard<std::mutex> lock(m_initMutex);
+            m_error = L"この録音デバイスはすでに開いています。";
+            return false;
+        }
         m_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (!m_stopEvent) {
             std::lock_guard<std::mutex> lock(m_initMutex);
@@ -747,7 +842,11 @@ public:
     }
 
     bool IsRunning() const noexcept { return m_running.load(); }
-    std::wstring const& Error() const noexcept { return m_error; }
+    // 開始失敗・デバイスが外れた理由（ワーカースレッドが後から書くこともある）。
+    std::wstring Error() const {
+        std::lock_guard<std::mutex> lock(m_initMutex);
+        return m_error;
+    }
     SampleRing& Ring() noexcept { return m_ring; }
 
     // ソースごとの音量（0.0 - 1.0）。ミックススレッドが MixInto の gain として読む。
@@ -772,11 +871,16 @@ public:
             errorText = L"この録音デバイスはすでに単独のグラフで開いています";
             return E_UNEXPECTED;
         }
+        if (m_externalMode || m_graph || m_sourceFilter) {
+            // 二重 Attach は、前のグラフ参照を上書きしてフィルタを孤児にするので弾く。
+            // 開き直すときは先に DetachGraph すること。
+            errorText = L"この録音デバイスはすでに映像のグラフに接続しています";
+            return E_UNEXPECTED;
+        }
 
         m_externalMode = true;
         m_running.store(false);
         // 映像側と同じグラフを指す（参照を 1 つ持つ。単独モードのように自分で作ったグラフではない）
-        m_graph = nullptr;
         graph->AddRef();
         m_graph.attach(graph);
 
@@ -786,19 +890,9 @@ public:
                 ? (L"この録音デバイスを映像のグラフに接続できませんでした（" + FormatHresult(hr) + L"）")
                 : (m_openMessage + L"（" + FormatHresult(hr) + L"）");
             // グラフは止めずに、このタップが追加したフィルタとコールバックだけを外す。
-            // （CloseGraph は同居モードでは IMediaControl::Stop を呼ばない）
-            // 未接続のフィルタを残すと、映像のグラフの Run に影響することがあるので取り除く。
-            if (m_graph) {
-                if (m_grabberFilter) {
-                    m_graph->RemoveFilter(m_grabberFilter.get());
-                }
-                if (m_nullRenderer) {
-                    m_graph->RemoveFilter(m_nullRenderer.get());
-                }
-                if (m_sourceFilter) {
-                    m_graph->RemoveFilter(m_sourceFilter.get());
-                }
-            }
+            // （CloseGraph は同居モードでは IMediaControl::Stop を呼ばず、追加した
+            //   フィルタをグラフから取り除く。未接続のフィルタを残すと、映像の
+            //   グラフの Run に影響することがあるため）
             CloseGraph();
             m_externalMode = false;
             return hr;
@@ -807,10 +901,19 @@ public:
         return S_OK;
     }
 
-    void SetPushCallback(AudioPushCallback callback) { m_push = std::move(callback); }
+    void SetPushCallback(AudioPushCallback callback) {
+        // 接続後に差し替える場合も、BufferCB が m_push を読んでいる最中と競合しないようにする。
+        if (m_callbackState) {
+            std::lock_guard<std::mutex> lock(m_callbackState->mutex);
+            m_push = std::move(callback);
+            return;
+        }
+        m_push = std::move(callback);
+    }
 
-    // グラフを止めたあとに呼ぶ（この時点で映像側の IMediaControl は Stop 済み）。
-    // コールバックを外すので、以降は PCM が来ない。
+    // できればグラフを止めたあとに呼ぶ。止める前に呼ばれても、コールバックの
+    // 共有状態を先に外すので以降 PCM は渡らず、このタップが追加したフィルタは
+    // グラフから取り除かれてデバイスも解放される。
     void DetachGraph() {
         if (!m_externalMode) {
             return;
@@ -824,14 +927,13 @@ public:
 
 private:
     // SampleGrabber のコールバック。InputCapture のメンバ関数の中（OpenGraph / CloseGraph）で
-    // new・保持・Detach するため、使う前に完全型にしておく。
+    // new・保持するため、使う前に完全型にしておく。
     // BufferCB だけは InputCapture が完全型になってから外側で定義する（owner->... を呼ぶため）。
+    // owner は直接持たず、共有状態（CallbackState）を shared_ptr で持つ。
     class GrabberCallback final : public ISampleGrabberCB {
     public:
-        explicit GrabberCallback(InputCapture* owner) noexcept
-            : m_owner(owner) {}
-
-        void Detach() noexcept { m_owner.store(nullptr, std::memory_order_release); }
+        explicit GrabberCallback(std::shared_ptr<CallbackState> state) noexcept
+            : m_state(std::move(state)) {}
 
         HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** object) override {
             if (object == nullptr) {
@@ -865,7 +967,7 @@ private:
     private:
         ~GrabberCallback() = default;
 
-        std::atomic<InputCapture*> m_owner;
+        std::shared_ptr<CallbackState> m_state;
         LONG m_refCount = 1;
     };
 
@@ -931,6 +1033,7 @@ private:
         // （グラフは動いているのに 0 バイトのまま、という状態を早く気付けるように）。
         const auto runStartedAt = std::chrono::steady_clock::now();
         bool warnedNoData = false;
+        int loopCount = 0;
 
         while (!m_stop.load() && !m_closed.load()) {
             const DWORD waitResult = WaitForSingleObject(m_stopEvent, 50);
@@ -951,8 +1054,30 @@ private:
                 }
             }
             PumpGraphEvents();
+            // EC_DEVICE_LOST が来ないままグラフだけ止まる無効化もあるので、約 1 秒ごとに状態も見る。
+            // （遷移中を表す VFW_S_STATE_INTERMEDIATE などでは止まった扱いにしない）
+            if (++loopCount >= 20) {
+                loopCount = 0;
+                if (m_control && !m_closed.load()) {
+                    FILTER_STATE graphState = State_Running;
+                    const HRESULT stateResult =
+                        m_control->GetState(0, reinterpret_cast<OAFilterState*>(&graphState));
+                    if (stateResult == S_OK && graphState == State_Stopped) {
+                        AudioLog(L"録音デバイスのグラフが止まりました（デバイス無効化の可能性）");
+                        m_closed.store(true);
+                    }
+                }
+            }
         }
 
+        if (m_closed.load() && !m_stop.load()) {
+            // 自分で止めたのではなく取れなくなった場合。次に音声を ON にしたときに
+            // 死んだキャプチャを共有せず作り直せるよう、理由を残して終わる。
+            std::lock_guard<std::mutex> lock(m_initMutex);
+            if (m_error.empty()) {
+                m_error = L"録音デバイスが外れたか、無効化されました。";
+            }
+        }
         m_running.store(false);
         CloseGraph();
         m_ring.Clear();
@@ -1406,12 +1531,16 @@ private:
             m_connectRoute.empty() ? L"不明" : m_connectRoute.c_str());
 
         // 8) コールバック（参照カウント 1 を m_callback が持ち、SetCallback がさらに 1 つ持つ）
-        auto* callback = new (std::nothrow) GrabberCallback(this);
+        //    owner は共有状態経由で渡す（Detach と BufferCB の競合で解放済みを触らないため）。
+        m_callbackState = std::make_shared<CallbackState>();
+        m_callbackState->owner = this;
+        auto* callback = new (std::nothrow) GrabberCallback(m_callbackState);
         if (callback == nullptr) {
+            m_callbackState->Detach();
+            m_callbackState = nullptr;
             return Fail(E_OUTOFMEMORY, L"コールバック用のメモリを確保できませんでした");
         }
         m_callback.attach(callback);
-        m_callbackRaw = callback;
         hr = m_grabber->SetCallback(callback, 1); // 1 = BufferCB
         if (FAILED(hr)) {
             return Fail(hr, L"SampleGrabber にコールバックを設定できませんでした");
@@ -1577,20 +1706,50 @@ private:
     }
 
     void CloseGraph() {
+        // 順序はモードで変える。
+        //   単独モード: 先にグラフを止める（ストリーミングスレッドが終わるまで待つ）。
+        //               そのあとでコールバックを外すので、実行中の BufferCB は残らない。
+        //   同居モード: グラフは映像側のものなので止められない。先に共有状態を外して
+        //               実行中の BufferCB の完了を待ち、以降を無効にしてから、
+        //               このタップが追加したフィルタをグラフから取り除く
+        //               （外さないとグラフがフィルタを持ち続け、デバイスを掴んだままになる）。
+        if (!m_externalMode && m_control) {
+            m_control->Stop();
+        }
+        if (m_callbackState) {
+            m_callbackState->Detach();
+        }
         if (m_grabber) {
             m_grabber->SetCallback(nullptr, 1);
         }
-        if (m_callbackRaw != nullptr) {
-            m_callbackRaw->Detach();
-            m_callbackRaw = nullptr;
-        }
-        // 同居モードのグラフ（映像側が持っている）は、ここでは止めない。
-        // Stop すると映像まで止まってしまう。
-        if (m_control && !m_externalMode) {
-            m_control->Stop();
+        if (m_externalMode && m_graph) {
+            // 接続したまま取り除く（RemoveFilter が接続も切る）。失敗しても解放は進めるが、
+            // デバイスが掴まれたままになる手がかりとしてログに残す。
+            struct NamedFilter {
+                IBaseFilter* filter;
+                wchar_t const* name;
+            };
+            const NamedFilter filters[3] = {
+                { m_grabberFilter.get(), L"SampleGrabber" },
+                { m_nullRenderer.get(), L"NullRenderer" },
+                { m_sourceFilter.get(), L"録音デバイス" },
+            };
+            for (NamedFilter const& entry : filters) {
+                if (entry.filter == nullptr) {
+                    continue;
+                }
+                const HRESULT hr = m_graph->RemoveFilter(entry.filter);
+                if (FAILED(hr)) {
+                    AudioLog(
+                        L"映像のグラフから %s フィルタを取り除けませんでした（%s）",
+                        entry.name,
+                        FormatHresult(hr).c_str());
+                }
+            }
         }
 
         m_callback = nullptr;
+        m_callbackState = nullptr;
         m_grabber = nullptr;
         m_grabberFilter = nullptr;
         m_nullRenderer = nullptr;
@@ -2020,11 +2179,11 @@ private:
     std::atomic<bool> m_closed{ false };
     std::atomic<float> m_volume{ 1.0f };
     std::atomic<uint64_t> m_bytesReceived{ 0 };
-    std::mutex m_initMutex;
+    mutable std::mutex m_initMutex; // m_error の読み書き（Error() は const）
     std::condition_variable m_initCv;
     std::wstring m_error;
 
-    // DirectShow のグラフ（ワーカースレッドだけが触る）
+    // DirectShow のグラフ（単独モードではワーカースレッド、同居モードでは映像側のスレッドが触る）
     winrt::com_ptr<IGraphBuilder> m_graph;
     winrt::com_ptr<ICaptureGraphBuilder2> m_builder;
     winrt::com_ptr<IMediaControl> m_control;
@@ -2034,7 +2193,8 @@ private:
     winrt::com_ptr<ISampleGrabber> m_grabber;
     winrt::com_ptr<IBaseFilter> m_nullRenderer;
     winrt::com_ptr<ISampleGrabberCB> m_callback;
-    GrabberCallback* m_callbackRaw = nullptr;
+    // BufferCB と共有する状態（コールバック側も shared_ptr で持つ）。
+    std::shared_ptr<CallbackState> m_callbackState;
 
     // 受け取る音声の形式（接続後に決まる）と、ミキサー出力への変換の状態
     PcmConversion m_conv;
@@ -2047,15 +2207,22 @@ private:
 
 // SampleGrabber のコールバック本体（DirectShow のストリーミングスレッドから呼ばれる）。
 HRESULT STDMETHODCALLTYPE InputCapture::GrabberCallback::BufferCB(double, BYTE* buffer, long length) {
-    InputCapture* owner = m_owner.load(std::memory_order_acquire);
-    if (owner == nullptr) {
-        return S_OK;
+    // 呼び出し中にこのコールバック自体が解放されないよう、自分の参照を 1 つ持つ。
+    AddRef();
+    // 共有状態のコピーを持ち、owner の確認から処理の完了まで mutex を保持する。
+    // Detach 側は同じ mutex を取ってから owner を外すので、処理中に解放が進むことはない。
+    std::shared_ptr<CallbackState> state = m_state;
+    if (state) {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (state->owner != nullptr) {
+            try {
+                state->owner->OnAudioBuffer(buffer, length);
+            } catch (...) {
+                // 例外を DirectShow のスレッドへ漏らさない
+            }
+        }
     }
-    try {
-        owner->OnAudioBuffer(buffer, length);
-    } catch (...) {
-        // 例外を DirectShow のスレッドへ漏らさない
-    }
+    Release();
     return S_OK;
 }
 
@@ -2121,7 +2288,12 @@ struct AudioGraphTap::Impl {
     std::unique_ptr<InputCapture> capture;
 
     HRESULT Attach(IGraphBuilder* graph, std::wstring& errorText) {
-        if (!capture) {
+        if (capture) {
+            // 二重 Attach は前の接続を孤児にするので弾く（開き直すときは先に Detach）。
+            errorText = L"この録音デバイスはすでに映像のグラフに接続しています";
+            return E_UNEXPECTED;
+        }
+        {
             // InputCapture はミキサー出力の形式で作る（音声形式の候補選び・変換の目安）。
             WAVEFORMATEX target{};
             target.wFormatTag = WAVE_FORMAT_PCM;
@@ -2164,9 +2336,17 @@ struct AudioMixer::Impl {
     std::thread m_thread;
     std::atomic<bool> m_stop{ false };
     std::atomic<bool> m_ready{ false };
+    // 出力デバイスが今使えるか。デバイス無効化・既定デバイス変更で使えなくなると
+    // false になり、再初期化に成功すると true に戻る（IsRunning がこれを返す）。
     std::atomic<bool> m_started{ false };
+    // ミックススレッドが生きているか（再初期化の試行中も true）。
+    std::atomic<bool> m_threadAlive{ false };
+    // 出力を開き直すたびに増える世代。App 側が「出力が復旧した／形式が変わった」ことを
+    // 検知するために公開する（OutputGeneration）。
+    std::atomic<uint64_t> m_outputGeneration{ 0 };
     std::mutex m_initMutex;
     std::condition_variable m_initCv;
+    // 最後の出力まわりの失敗理由（開始失敗・デバイス無効化など）。復旧したら空に戻る。
     std::wstring m_error;
 
     // m_captures / m_inputCaptures / m_refs / m_idToRef / フォーマットはこの mutex で守る。
@@ -2188,6 +2368,9 @@ struct AudioMixer::Impl {
         PcmConversion conversion;
         bool configured = false;       // 変換の設定をしたか（プッシュするスレッドだけが触る）
         std::atomic<uint64_t> bytesReceived{ 0 };
+        // 最後に PCM が届いた時刻（steady_clock のミリ秒）。作った直後は作成時刻。
+        // デバイスが外れて PCM が止まったことを IsSourceActive で判定するために使う。
+        std::atomic<uint64_t> lastPushMs{ 0 };
     };
     std::map<uint64_t, std::shared_ptr<ExternalSource>> m_externalSources;
 
@@ -2232,14 +2415,31 @@ struct AudioMixer::Impl {
 
     void MixerThread();
     HRESULT InitializeRender();
-    void MixLoop();
+    // 出力デバイスを開き直す前の後始末（ミックススレッドだけが呼ぶ）。
+    void ReleaseRender();
+    // S_OK = 停止要求で終わった。それ以外 = 出力デバイスが使えなくなった理由。
+    HRESULT MixLoop();
     void PublishReady(std::wstring message);
+    void SetOutputError(std::wstring message);
     WAVEFORMATEX CaptureFormat() const;
 };
+
+// steady_clock のミリ秒（外部ソースの最終受信時刻用）。
+static uint64_t SteadyNowMs() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
 
 bool AudioMixer::Impl::Start() {
     if (m_started.load()) {
         return true;
+    }
+    if (m_threadAlive.load()) {
+        // 出力デバイスの再初期化を試行中。新しいスレッドは立てず、今の状態を返す
+        // （復旧すれば IsRunning が true に戻る）。
+        return false;
     }
     if (m_thread.joinable()) {
         m_thread.join();
@@ -2252,6 +2452,7 @@ bool AudioMixer::Impl::Start() {
         m_error.clear();
     }
 
+    m_threadAlive.store(true);
     m_thread = std::thread(&AudioMixer::Impl::MixerThread, this);
 
     std::unique_lock<std::mutex> lock(m_initMutex);
@@ -2312,6 +2513,20 @@ void AudioMixer::Impl::PublishReady(std::wstring message) {
     m_initCv.notify_all();
 }
 
+void AudioMixer::Impl::SetOutputError(std::wstring message) {
+    std::lock_guard<std::mutex> lock(m_initMutex);
+    m_error = std::move(message);
+}
+
+void AudioMixer::Impl::ReleaseRender() {
+    if (m_renderAudioClient) {
+        m_renderAudioClient->Stop();
+    }
+    m_render = nullptr;
+    m_renderAudioClient = nullptr;
+    m_bufferFrames = 0;
+}
+
 WAVEFORMATEX AudioMixer::Impl::CaptureFormat() const {
     WAVEFORMATEX format{};
     format.wFormatTag = WAVE_FORMAT_PCM;
@@ -2331,29 +2546,113 @@ void AudioMixer::Impl::MixerThread() {
     DWORD taskIndex = 0;
     HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Audio", &taskIndex);
 
-    const HRESULT hr = InitializeRender();
-    if (FAILED(hr)) {
-        PublishReady(L"音声の出力デバイスを開けませんでした（" + FormatHresult(hr) + L"）");
-        if (mmcss) {
-            AvRevertMmThreadCharacteristics(mmcss);
+    // 最初の初期化に失敗したときは従来どおり Start へ理由を返して終わる。
+    // 一度開けたあとにデバイス無効化・既定デバイス変更で使えなくなった場合は、
+    // 無言で終わらず、既定の出力デバイスを開き直し続ける（Stop まで）。
+    // その間 IsRunning は false、LastError に理由が入り、復旧すると
+    // IsRunning が true に戻って OutputGeneration が増える。
+    bool firstOpen = true;
+    int retryCount = 0;
+    while (!m_stop.load()) {
+        WORD previousChannels = 0;
+        DWORD previousRate = 0;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            previousChannels = m_channels;
+            previousRate = m_sampleRate;
         }
-        if (comOwned) {
-            CoUninitialize();
+
+        const HRESULT hr = InitializeRender();
+        if (FAILED(hr)) {
+            ReleaseRender();
+            if (firstOpen) {
+                // Start が返った直後に呼び直されても再試行できるよう、先に下ろす
+                // （スレッド自体はこのあと片付けて終わる。次の Start は join で待つ）。
+                m_threadAlive.store(false);
+                PublishReady(L"音声の出力デバイスを開けませんでした（" + FormatHresult(hr) + L"）");
+                break;
+            }
+            ++retryCount;
+            if (retryCount == 1 || retryCount % 20 == 0) {
+                AudioLog(
+                    L"音声出力の再初期化に失敗しています（%d 回目 / %s）。再試行を続けます",
+                    retryCount,
+                    FormatHresult(hr).c_str());
+            }
+            // 停止要求にすぐ応えられるよう、小刻みに待つ。
+            for (int i = 0; i < 10 && !m_stop.load(); ++i) {
+                Sleep(50);
+            }
+            continue;
         }
-        return;
+        retryCount = 0;
+
+        if (!firstOpen) {
+            WORD channels = 0;
+            DWORD sampleRate = 0;
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                channels = m_channels;
+                sampleRate = m_sampleRate;
+            }
+            if (channels != previousChannels || sampleRate != previousRate) {
+                // 形式が変わった。溜まっている古い形式のサンプルは捨てる。
+                // キャプチャ側の変換先形式は開いたときのままなので、音程がずれる場合は
+                // ソースの音声を ON し直す必要がある（OutputGeneration の変化で気付ける）。
+                AudioLog(
+                    L"音声出力の形式が変わりました: %u ch / %lu Hz → %u ch / %lu Hz。"
+                    L"音程がずれるソースは音声を ON し直してください",
+                    static_cast<unsigned>(previousChannels),
+                    static_cast<unsigned long>(previousRate),
+                    static_cast<unsigned>(channels),
+                    static_cast<unsigned long>(sampleRate));
+                std::lock_guard<std::mutex> lock(m_mutex);
+                for (auto& entry : m_captures) {
+                    if (entry.second) {
+                        entry.second->Ring().Clear();
+                    }
+                }
+                for (auto& entry : m_inputCaptures) {
+                    if (entry.second) {
+                        entry.second->Ring().Clear();
+                    }
+                }
+                for (auto& entry : m_externalSources) {
+                    if (entry.second) {
+                        entry.second->ring.Clear();
+                        // 変換の作り直しは、次の Push が出力形式の変化を見て行う。
+                    }
+                }
+            }
+            AudioLog(L"音声出力を再初期化しました");
+        }
+        firstOpen = false;
+        m_outputGeneration.fetch_add(1);
+        SetOutputError(std::wstring());
+        m_started.store(true);
+        PublishReady(std::wstring());
+
+        const HRESULT loopResult = MixLoop();
+
+        m_started.store(false);
+        ReleaseRender();
+        if (m_stop.load() || SUCCEEDED(loopResult)) {
+            break;
+        }
+        SetOutputError(
+            L"音声の出力デバイスが使えなくなりました（" + FormatHresult(loopResult) +
+            L"）。既定の出力デバイスを開き直しています。");
+        AudioLog(
+            L"音声出力が使えなくなりました（%s）。既定の出力デバイスを開き直します",
+            FormatHresult(loopResult).c_str());
+        for (int i = 0; i < 10 && !m_stop.load(); ++i) {
+            Sleep(50);
+        }
     }
-
-    m_started.store(true);
-    PublishReady(std::wstring());
-
-    MixLoop();
 
     m_started.store(false);
-    if (m_renderAudioClient) {
-        m_renderAudioClient->Stop();
-    }
-    m_render = nullptr;
-    m_renderAudioClient = nullptr;
+    ReleaseRender();
+    m_threadAlive.store(false);
 
     if (mmcss) {
         AvRevertMmThreadCharacteristics(mmcss);
@@ -2418,25 +2717,31 @@ HRESULT AudioMixer::Impl::InitializeRender() {
         }
     }
 
+    if (channels == 0 || sampleRate == 0 || (!isFloat && bits != 16) ||
+        (isFloat && bits != 32)) {
+        CoTaskMemFree(mixFormat);
+        return AUDCLNT_E_UNSUPPORTED_FORMAT;
+    }
+
     // 共有モードなので、出力デバイスのミックスフォーマットをそのまま使う。
+    // 途中まで進んで失敗しても中途半端な状態を残さないよう、成功するまでローカルで持つ
+    // （再初期化の再試行で、前回の残りへ上書きしないため）。
     hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 0, 0, mixFormat, nullptr);
     CoTaskMemFree(mixFormat);
     if (FAILED(hr)) {
         return hr;
     }
 
-    if (channels == 0 || sampleRate == 0 || (!isFloat && bits != 16)) {
-        return AUDCLNT_E_UNSUPPORTED_FORMAT;
+    UINT32 bufferFrames = 0;
+    hr = client->GetBufferSize(&bufferFrames);
+    if (FAILED(hr) || bufferFrames == 0) {
+        return FAILED(hr) ? hr : E_FAIL;
     }
 
-    hr = client->GetBufferSize(&m_bufferFrames);
-    if (FAILED(hr)) {
-        return hr;
-    }
-
-    hr = client->GetService(__uuidof(IAudioRenderClient), m_render.put_void());
-    if (FAILED(hr)) {
-        return hr;
+    winrt::com_ptr<IAudioRenderClient> render;
+    hr = client->GetService(__uuidof(IAudioRenderClient), render.put_void());
+    if (FAILED(hr) || !render) {
+        return FAILED(hr) ? hr : E_NOINTERFACE;
     }
 
     hr = client->Start();
@@ -2445,6 +2750,8 @@ HRESULT AudioMixer::Impl::InitializeRender() {
     }
 
     m_renderAudioClient = client;
+    m_render = render;
+    m_bufferFrames = bufferFrames;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_channels = channels;
@@ -2461,31 +2768,57 @@ HRESULT AudioMixer::Impl::InitializeRender() {
     return S_OK;
 }
 
-void AudioMixer::Impl::MixLoop() {
+HRESULT AudioMixer::Impl::MixLoop() {
     std::vector<float> mix;
+    int getBufferFailures = 0;
+    // バッファがまったく空かない状態が続いたら、デバイスが消費していないとみなす。
+    std::chrono::steady_clock::time_point fullSince{};
+    bool bufferFull = false;
 
     while (!m_stop.load()) {
         UINT32 padding = 0;
-        if (FAILED(m_renderAudioClient->GetCurrentPadding(&padding))) {
-            AudioLog(L"GetCurrentPadding が失敗しました");
-            return;
+        const HRESULT paddingResult = m_renderAudioClient->GetCurrentPadding(&padding);
+        if (FAILED(paddingResult)) {
+            // デバイス無効化・既定デバイス変更ではここで AUDCLNT_E_DEVICE_INVALIDATED が返る。
+            // 呼び出し側（MixerThread）が既定デバイスを開き直す。
+            AudioLog(L"GetCurrentPadding が失敗しました（%s）", FormatHresult(paddingResult).c_str());
+            return paddingResult;
         }
 
         UINT32 available = (m_bufferFrames > padding) ? (m_bufferFrames - padding) : 0;
         if (available == 0) {
+            const auto now = std::chrono::steady_clock::now();
+            if (!bufferFull) {
+                bufferFull = true;
+                fullSince = now;
+            } else if (now - fullSince > std::chrono::seconds(3)) {
+                AudioLog(L"音声出力バッファが 3 秒以上空きません。デバイスを開き直します");
+                return AUDCLNT_E_DEVICE_INVALIDATED;
+            }
             Sleep(2);
             continue;
         }
+        bufferFull = false;
         // 一度に大量に書くと遅延が増えるので、ほどほどに区切る。
         if (available > 4096) {
             available = 4096;
         }
 
         BYTE* data = nullptr;
-        if (FAILED(m_render->GetBuffer(available, &data)) || !data) {
+        const HRESULT bufferResult = m_render->GetBuffer(available, &data);
+        if (FAILED(bufferResult) || !data) {
+            const HRESULT hr = FAILED(bufferResult) ? bufferResult : E_FAIL;
+            // 無効化系はすぐ開き直す。それ以外も、失敗し続けるなら無言で回さず開き直す。
+            if (hr == AUDCLNT_E_DEVICE_INVALIDATED ||
+                hr == AUDCLNT_E_SERVICE_NOT_RUNNING ||
+                ++getBufferFailures > 100) {
+                AudioLog(L"音声出力バッファを取得できません（%s）", FormatHresult(hr).c_str());
+                return hr;
+            }
             Sleep(2);
             continue;
         }
+        getBufferFailures = 0;
 
         const size_t channels = static_cast<size_t>(m_channels);
         const size_t totalSamples = static_cast<size_t>(available) * channels;
@@ -2531,8 +2864,13 @@ void AudioMixer::Impl::MixLoop() {
             }
         }
 
-        m_render->ReleaseBuffer(available, 0);
+        const HRESULT releaseResult = m_render->ReleaseBuffer(available, 0);
+        if (FAILED(releaseResult)) {
+            AudioLog(L"音声出力バッファを返せません（%s）", FormatHresult(releaseResult).c_str());
+            return releaseResult;
+        }
     }
+    return S_OK;
 }
 
 uint64_t AudioMixer::Impl::AddSource(DWORD processId, std::wstring& errorText) {
@@ -2547,10 +2885,14 @@ uint64_t AudioMixer::Impl::AddSource(DWORD processId, std::wstring& errorText) {
     }
 
     // 同じプロセスのウィンドウが複数あってもキャプチャは 1 本を共有する（二重取り込みを防ぐ）。
+    // ただし対象プロセスの終了などで死んだキャプチャは共有せず、作り直す。
+    // 参照カウントは残しておく（既存の ID が新しいキャプチャを引き継ぐため。
+    // 作り直しに失敗しても、既存 ID の RemoveSource で正しく数えられる）。
+    std::shared_ptr<ProcessCapture> dead;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         auto existing = m_captures.find(processId);
-        if (existing != m_captures.end()) {
+        if (existing != m_captures.end() && existing->second && existing->second->IsRunning()) {
             m_refs[processId] += 1;
             const uint64_t id = m_nextId++;
             SourceRef ref;
@@ -2559,6 +2901,18 @@ uint64_t AudioMixer::Impl::AddSource(DWORD processId, std::wstring& errorText) {
             m_idToRef[id] = ref;
             return id;
         }
+        if (existing != m_captures.end()) {
+            dead = existing->second;
+            m_captures.erase(existing);
+        }
+    }
+    if (dead) {
+        const std::wstring reason = dead->Error();
+        AudioLog(
+            L"死んだ音声キャプチャを作り直します: pid=%lu（%s）",
+            static_cast<unsigned long>(processId),
+            reason.empty() ? L"理由不明" : reason.c_str());
+        dead->Stop();
     }
 
     WAVEFORMATEX format{};
@@ -2577,25 +2931,32 @@ uint64_t AudioMixer::Impl::AddSource(DWORD processId, std::wstring& errorText) {
         return 0;
     }
 
-    std::lock_guard<std::mutex> lock(m_mutex);
-    auto existing = m_captures.find(processId);
-    if (existing != m_captures.end()) {
-        m_refs[processId] += 1;
-        const uint64_t id = m_nextId++;
+    std::shared_ptr<ProcessCapture> replacedDead;
+    uint64_t id = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto existing = m_captures.find(processId);
+        if (existing != m_captures.end() && existing->second && existing->second->IsRunning()) {
+            // 開始している間に別の呼び出しが作っていたら、そちらを共有する
+            // （こちらで作った capture はスコープを抜けるときに止まる）。
+            m_refs[processId] += 1;
+        } else {
+            if (existing != m_captures.end()) {
+                replacedDead = existing->second;
+                m_captures.erase(existing);
+            }
+            m_captures[processId] = capture;
+            m_refs[processId] += 1; // 死んだ分を引き継いだ既存 ID のぶん + 今回の 1
+        }
+        id = m_nextId++;
         SourceRef ref;
         ref.isInput = false;
         ref.processId = processId;
         m_idToRef[id] = ref;
-        return id;
     }
-
-    m_captures[processId] = capture;
-    m_refs[processId] = 1;
-    const uint64_t id = m_nextId++;
-    SourceRef ref;
-    ref.isInput = false;
-    ref.processId = processId;
-    m_idToRef[id] = ref;
+    if (replacedDead) {
+        replacedDead->Stop();
+    }
     return id;
 }
 
@@ -2611,10 +2972,13 @@ uint64_t AudioMixer::Impl::AddInputSource(std::wstring const& endpointId, std::w
     }
 
     // 同じ録音デバイスを複数のソースで使っても、キャプチャは 1 本を共有する。
+    // ただしデバイスが外れるなどして死んだキャプチャは共有せず、作り直す
+    // （参照カウントの扱いは AddSource と同じ）。
+    std::shared_ptr<InputCapture> dead;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         auto existing = m_inputCaptures.find(endpointId);
-        if (existing != m_inputCaptures.end()) {
+        if (existing != m_inputCaptures.end() && existing->second && existing->second->IsRunning()) {
             m_inputRefs[endpointId] += 1;
             const uint64_t id = m_nextId++;
             SourceRef ref;
@@ -2623,6 +2987,18 @@ uint64_t AudioMixer::Impl::AddInputSource(std::wstring const& endpointId, std::w
             m_idToRef[id] = ref;
             return id;
         }
+        if (existing != m_inputCaptures.end()) {
+            dead = existing->second;
+            m_inputCaptures.erase(existing);
+        }
+    }
+    if (dead) {
+        const std::wstring reason = dead->Error();
+        AudioLog(
+            L"死んだ録音デバイスのキャプチャを作り直します: %s（%s）",
+            endpointId.c_str(),
+            reason.empty() ? L"理由不明" : reason.c_str());
+        dead->Stop();
     }
 
     WAVEFORMATEX format{};
@@ -2640,25 +3016,30 @@ uint64_t AudioMixer::Impl::AddInputSource(std::wstring const& endpointId, std::w
         return 0;
     }
 
-    std::lock_guard<std::mutex> lock(m_mutex);
-    auto existing = m_inputCaptures.find(endpointId);
-    if (existing != m_inputCaptures.end()) {
-        m_inputRefs[endpointId] += 1;
-        const uint64_t id = m_nextId++;
+    std::shared_ptr<InputCapture> replacedDead;
+    uint64_t id = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto existing = m_inputCaptures.find(endpointId);
+        if (existing != m_inputCaptures.end() && existing->second && existing->second->IsRunning()) {
+            m_inputRefs[endpointId] += 1;
+        } else {
+            if (existing != m_inputCaptures.end()) {
+                replacedDead = existing->second;
+                m_inputCaptures.erase(existing);
+            }
+            m_inputCaptures[endpointId] = capture;
+            m_inputRefs[endpointId] += 1; // 死んだ分を引き継いだ既存 ID のぶん + 今回の 1
+        }
+        id = m_nextId++;
         SourceRef ref;
         ref.isInput = true;
         ref.endpointId = endpointId;
         m_idToRef[id] = ref;
-        return id;
     }
-
-    m_inputCaptures[endpointId] = capture;
-    m_inputRefs[endpointId] = 1;
-    const uint64_t id = m_nextId++;
-    SourceRef ref;
-    ref.isInput = true;
-    ref.endpointId = endpointId;
-    m_idToRef[id] = ref;
+    if (replacedDead) {
+        replacedDead->Stop();
+    }
     return id;
 }
 
@@ -2673,6 +3054,8 @@ uint64_t AudioMixer::Impl::CreateExternalSource(std::wstring const& label, std::
 
     auto source = std::make_shared<ExternalSource>();
     source->label = label;
+    // グラフが動き出すまでの猶予として、作成時刻を「最後に届いた時刻」に入れておく。
+    source->lastPushMs.store(SteadyNowMs());
 
     std::lock_guard<std::mutex> lock(m_mutex);
     // ほかの録音デバイスと同じく 2 秒ぶん。ミックス側が詰まっても取りこぼしにくいように。
@@ -2721,6 +3104,7 @@ bool AudioMixer::Impl::PushExternalAudio(
         targetRate = m_sampleRate;
     }
 
+    source->lastPushMs.store(SteadyNowMs());
     const uint64_t previousBytes = source->bytesReceived.fetch_add(static_cast<uint64_t>(length));
     if (previousBytes == 0) {
         AudioLog(
@@ -2751,7 +3135,10 @@ bool AudioMixer::Impl::PushExternalAudio(
         conversion.sourceChannels != channels ||
         conversion.sourceRate != sampleRate ||
         conversion.sourceBytesPerSample != bytesPerSample ||
-        conversion.sourceIsFloat != isFloat) {
+        conversion.sourceIsFloat != isFloat ||
+        // 出力デバイスが変わってミキサー出力の形式が変わった場合も作り直す。
+        conversion.targetChannels != targetChannels ||
+        conversion.targetRate != targetRate) {
         ConfigurePcmConversion(
             conversion, isFloat, channels, sampleRate, bytesPerSample, targetChannels, targetRate);
         source->configured = true;
@@ -2903,7 +3290,14 @@ bool AudioMixer::Impl::IsSourceActive(uint64_t id) const {
     const SourceRef& ref = it->second;
     if (ref.isExternal) {
         auto source = m_externalSources.find(id);
-        return source != m_externalSources.end() && source->second != nullptr;
+        if (source == m_externalSources.end() || !source->second) {
+            return false;
+        }
+        // 同居グラフのデバイスが外れると PCM が止まる。ミュート中も Push 自体は来るので、
+        // 3 秒以上届いていなければ「取れていない」として扱う（作成直後は猶予がある）。
+        const uint64_t lastPushMs = source->second->lastPushMs.load();
+        const uint64_t nowMs = SteadyNowMs();
+        return lastPushMs != 0 && nowMs >= lastPushMs && nowMs - lastPushMs <= 3000;
     }
     if (ref.isInput) {
         auto capture = m_inputCaptures.find(ref.endpointId);
@@ -2931,6 +3325,10 @@ void AudioMixer::Stop() {
 
 bool AudioMixer::IsRunning() const {
     return m_impl && m_impl->m_started.load();
+}
+
+uint64_t AudioMixer::OutputGeneration() const {
+    return m_impl ? m_impl->m_outputGeneration.load() : 0;
 }
 
 uint64_t AudioMixer::AddSource(DWORD processId, std::wstring& errorText) {

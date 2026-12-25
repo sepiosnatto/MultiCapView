@@ -1,6 +1,8 @@
 // MultiCapView (MCV) - Direct3D 11 レンダラー実装
 #include "Renderer.h"
 
+#include <cstdio>
+
 namespace mcv {
 
 namespace {
@@ -315,6 +317,10 @@ Renderer::~Renderer() {
 }
 
 bool Renderer::Initialize(HWND hwnd) {
+    // 作り直しの経路（Shutdown → Initialize）でも使えるよう、消失の印を消す。
+    m_deviceRemoved = false;
+    m_deviceRemovedReason = S_OK;
+
     RECT rc{};
     if (!GetClientRect(hwnd, &rc)) {
         return false;
@@ -401,6 +407,18 @@ bool Renderer::CreateDeviceAndSwapChain(HWND hwnd, UINT width, UINT height) {
     hr = m_device->QueryInterface(IID_PPV_ARGS(dxgiDevice.put()));
     if (FAILED(hr)) {
         return false;
+    }
+
+    // Present のキューに溜められるフレーム数を 1 に絞り、表示遅延を減らす。
+    // これはデバイス側（IDXGIDevice1）の設定で、スワップチェーンの
+    // FRAME_LATENCY_WAITABLE_OBJECT フラグや待ちハンドルの処理は要らないため、
+    // 既存の Present(1, 0)（vsync 同期）のまま使える。設定できなくても
+    // 従来どおり動くので、失敗はログだけ出して続ける。
+    winrt::com_ptr<IDXGIDevice1> dxgiDevice1;
+    if (SUCCEEDED(m_device->QueryInterface(IID_PPV_ARGS(dxgiDevice1.put()))) && dxgiDevice1) {
+        if (FAILED(dxgiDevice1->SetMaximumFrameLatency(1))) {
+            OutputDebugStringW(L"[MCV] SetMaximumFrameLatency(1) に失敗しました（既定のまま続行）\n");
+        }
     }
 
     winrt::com_ptr<IDXGIAdapter> adapter;
@@ -603,14 +621,44 @@ bool Renderer::CreateRenderTarget() {
     winrt::com_ptr<ID3D11Texture2D> backBuffer;
     HRESULT hr = m_swapChain->GetBuffer(0, IID_PPV_ARGS(backBuffer.put()));
     if (FAILED(hr)) {
+        NotePossibleDeviceRemoval(hr);
         return false;
     }
     hr = m_device->CreateRenderTargetView(backBuffer.get(), nullptr, m_rtv.put());
-    return SUCCEEDED(hr);
+    if (FAILED(hr)) {
+        NotePossibleDeviceRemoval(hr);
+        return false;
+    }
+    return true;
 }
 
 void Renderer::ReleaseRenderTarget() {
     m_rtv = nullptr;
+}
+
+bool Renderer::NotePossibleDeviceRemoval(HRESULT hr) noexcept {
+    if (m_deviceRemoved) {
+        return true;
+    }
+    if (hr != DXGI_ERROR_DEVICE_REMOVED && hr != DXGI_ERROR_DEVICE_RESET &&
+        hr != DXGI_ERROR_DEVICE_HUNG && hr != DXGI_ERROR_DRIVER_INTERNAL_ERROR) {
+        return false;
+    }
+
+    m_deviceRemoved = true;
+    // 理由はデバイスから取り直す（DEVICE_HUNG 等の内訳が分かる）。
+    m_deviceRemovedReason = m_device ? m_device->GetDeviceRemovedReason() : hr;
+    if (SUCCEEDED(m_deviceRemovedReason)) {
+        m_deviceRemovedReason = hr;
+    }
+
+    wchar_t message[128]{};
+    swprintf_s(
+        message,
+        L"[MCV] GPU デバイスが失われました (reason=0x%08X)\n",
+        static_cast<unsigned int>(m_deviceRemovedReason));
+    OutputDebugStringW(message);
+    return true;
 }
 
 void Renderer::Resize(UINT width, UINT height) {
@@ -630,6 +678,7 @@ void Renderer::Resize(UINT width, UINT height) {
 
     HRESULT hr = m_swapChain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
     if (FAILED(hr)) {
+        NotePossibleDeviceRemoval(hr);
         return;
     }
     m_width = width;
@@ -640,6 +689,18 @@ void Renderer::Resize(UINT width, UINT height) {
 bool Renderer::BeginFrame(float r, float g, float b, float a) {
     if (!m_rtv || !m_context) {
         return false;
+    }
+    if (m_deviceRemoved) {
+        return false;
+    }
+    // Present を待たずに消失に気付けるよう、フレームの頭でも確認する。
+    // 失われたデバイスへ描画やコピーを続けても何も出ないため、ここで止める。
+    if (m_device) {
+        const HRESULT reason = m_device->GetDeviceRemovedReason();
+        if (FAILED(reason)) {
+            NotePossibleDeviceRemoval(reason);
+            return false;
+        }
     }
 
     ID3D11RenderTargetView* rtv = m_rtv.get();
@@ -812,7 +873,12 @@ HRESULT Renderer::EndFrame() {
     if (!m_swapChain) {
         return E_FAIL;
     }
-    return m_swapChain->Present(1, 0);
+    if (m_deviceRemoved) {
+        return m_deviceRemovedReason; // Present せず、理由をそのまま返す
+    }
+    const HRESULT hr = m_swapChain->Present(1, 0);
+    NotePossibleDeviceRemoval(hr);
+    return hr;
 }
 
 } // namespace mcv

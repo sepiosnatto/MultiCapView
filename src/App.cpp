@@ -24,6 +24,8 @@ namespace mcv {
 namespace {
 
 constexpr wchar_t kWindowClassName[] = L"MultiCapViewMainWindow";
+// 単一インスタンス制御用の名前付き Mutex（同じセッション内だけ。Local\ が既定）。
+constexpr wchar_t kSingleInstanceMutexName[] = L"Local\\MultiCapView.SingleInstance";
 constexpr UINT kCommandAddSource = 1001;          // メニュー「ウィンドウを追加...」
 constexpr UINT kCommandClearSources = 1002;
 constexpr UINT kCommandExit = 1003;
@@ -349,36 +351,64 @@ std::wstring EscapeMenuText(std::wstring const& text) {
 
 // 保存した手がかり（実行ファイル名＋タイトル → 実行ファイル名 → タイトル）に合う
 // ウィンドウの行を探す。見つからなければ -1。
+//
+// 候補が複数あるときは、どれか 1 つを勝手に選ばずに -1 を返す。
+// 同じアプリのウィンドウが複数ある状態で「実行ファイル名だけ」で先頭に繋ぐと、
+// 映したくないウィンドウ（別のタブ・別の文書など）が配信画面に映る事故になるため。
+// その場合は待機のままにし、候補が 1 つに絞れたとき（相手を閉じた・タイトルが
+// 一致したとき）に繋ぎ直すか、ソースプロパティで選び直してもらう。
 int FindWindowRowFor(
     std::vector<WindowEntry> const& windows,
     std::wstring const& exe,
     std::wstring const& title) {
     int exact = -1;
+    int exactCount = 0;
     int byExe = -1;
+    int byExeCount = 0;
     int byTitle = -1;
+    int byTitleCount = 0;
     for (int i = 0; i < static_cast<int>(windows.size()); ++i) {
         WindowEntry const& entry = windows[static_cast<size_t>(i)];
         if (!exe.empty() && SameTextNoCase(entry.processName, exe)) {
             if (byExe < 0) {
                 byExe = i;
             }
+            ++byExeCount;
             if (!title.empty() && SameTextNoCase(entry.title, title)) {
-                exact = i;
-                break;
+                if (exact < 0) {
+                    exact = i;
+                }
+                ++exactCount;
             }
         } else if (exe.empty() && !title.empty() && SameTextNoCase(entry.title, title)) {
             if (byTitle < 0) {
                 byTitle = i;
             }
+            ++byTitleCount;
         }
     }
-    if (exact >= 0) {
+    // 実行ファイル名とタイトルの両方が一致するものが 1 つだけなら、それが相手。
+    // 同じタイトルのウィンドウが複数あるときは見分けが付かないので選ばない。
+    if (exactCount == 1) {
         return exact;
     }
-    return (byExe >= 0) ? byExe : byTitle;
+    if (exactCount > 1) {
+        return -1;
+    }
+    // タイトルが変わっていても、同じアプリのウィンドウが 1 つだけならそれに繋ぐ。
+    if (byExeCount == 1) {
+        return byExe;
+    }
+    if (byExeCount > 1) {
+        return -1;
+    }
+    // 実行ファイル名が分からないときは、タイトルが一致するものが 1 つだけのときに限る。
+    return (byTitleCount == 1) ? byTitle : -1;
 }
 
 // 保存した手がかり（DevicePath → 表示名）に合うキャプチャデバイスの行を探す。
+// 表示名だけの照合は、同名のデバイスが複数あるときは選ばない
+// （別のキャプチャボードの映像を映してしまう事故を防ぐため。ウィンドウと同じ考え方）。
 int FindDeviceRowFor(
     std::vector<VideoDeviceEntry> const& devices,
     std::wstring const& devicePath,
@@ -391,11 +421,17 @@ int FindDeviceRowFor(
         }
     }
     if (!friendlyName.empty()) {
+        int byName = -1;
+        int byNameCount = 0;
         for (int i = 0; i < static_cast<int>(devices.size()); ++i) {
             if (SameTextNoCase(devices[static_cast<size_t>(i)].friendlyName, friendlyName)) {
-                return i;
+                if (byName < 0) {
+                    byName = i;
+                }
+                ++byNameCount;
             }
         }
+        return (byNameCount == 1) ? byName : -1;
     }
     return -1;
 }
@@ -605,14 +641,90 @@ App::~App() {
     m_sources.clear();
     // OnDestroy を通らない終わり方（初期化の途中で失敗した等）でも、
     // 逃がした出力先が残らないようにしておく。
+    // 戻せなかった分は記録（pending）に残り、次回起動時に知らせるので、
+    // ここでは理由をログにだけ残す。
     if (m_audioRoute.ActiveCount() > 0 || m_audioRoute.PendingRecordCount() > 0) {
         std::wstring report;
         m_audioRoute.RestoreAll(report);
+        if (!report.empty()) {
+            OutputDebugStringW(L"[MCV/audio] 終了時に戻せなかった出力先があります:\n");
+            OutputDebugStringW(report.c_str());
+        }
+    }
+    if (m_singleInstanceMutex != nullptr) {
+        CloseHandle(m_singleInstanceMutex);
+        m_singleInstanceMutex = nullptr;
     }
 }
 
 bool App::Initialize(HINSTANCE instance, int showCommand) {
     m_instance = instance;
+
+    // 単一インスタンス制御。二重に起動すると、レイアウトの自動保存や
+    // 二重音防止の復元記録（mcv_settings.ini）を 2 つのプロセスで取り合ってしまうため、
+    // すでに起動していたら既存のウィンドウを前面に出して、このプロセスは終了する。
+    //
+    // アップデートの差し替え役（--apply-update）は main で先に処理されてここには来ず、
+    // 差し替え後の起動は旧プロセスの終了を待ってから行われるので、競合しない
+    // （Mutex は旧プロセスの終了で解放される）。
+    {
+        SetLastError(ERROR_SUCCESS);
+        HANDLE mutex = CreateMutexW(nullptr, FALSE, kSingleInstanceMutexName);
+        const DWORD mutexError = GetLastError();
+        if (mutex != nullptr && mutexError != ERROR_ALREADY_EXISTS) {
+            // 最初のインスタンス。Mutex はプロセスの生存中ずっと保持する。
+            m_singleInstanceMutex = mutex;
+        } else {
+            // すでに起動している（ERROR_ALREADY_EXISTS）。
+            // 管理者として起動した既存インスタンスがあると、Mutex を開けずに
+            // ERROR_ACCESS_DENIED になることがあるので、その場合も既存を探す。
+            // どちらでもなければ（Mutex を作れないだけなら）起動を止めない。
+            const bool alreadyRunning =
+                (mutex != nullptr && mutexError == ERROR_ALREADY_EXISTS) ||
+                (mutex == nullptr && mutexError == ERROR_ACCESS_DENIED);
+            if (mutex != nullptr) {
+                // 二重起動した側は Mutex を保持しない
+                // （保持したまま既存が終了すると、名前だけ残って次の起動を邪魔するため）。
+                CloseHandle(mutex);
+            }
+            if (alreadyRunning) {
+                // 既存が起動の途中だと、まだウィンドウが無いことがあるので少し待って探す。
+                HWND existing = nullptr;
+                for (int attempt = 0; attempt < 20 && existing == nullptr; ++attempt) {
+                    existing = FindWindowW(kWindowClassName, nullptr);
+                    if (existing == nullptr) {
+                        Sleep(50);
+                    }
+                }
+                if (existing != nullptr) {
+                    if (IsIconic(existing)) {
+                        ShowWindow(existing, SW_RESTORE);
+                    }
+                    SetForegroundWindow(existing);
+                    // Run() に入らず正常終了させる（終了コード 0）。
+                    m_running = false;
+                    return true;
+                }
+                if (mutexError == ERROR_ALREADY_EXISTS) {
+                    MessageBoxW(
+                        nullptr,
+                        L"MultiCapView はすでに起動しています。\n"
+                        L"タスクバーやタスクトレイ付近にウィンドウが無いか確認してみてください。",
+                        L"MultiCapView (MCV)",
+                        MB_OK | MB_ICONINFORMATION);
+                    m_running = false;
+                    return true;
+                }
+                // アクセス拒否だが既存ウィンドウも見つからない場合は、
+                // 起動できない理由にはしない（単一インスタンス制御なしで続ける）。
+                OutputDebugStringW(
+                    L"[MCV] 単一インスタンス制御用の Mutex を開けませんでした。そのまま起動します。\n");
+            } else {
+                OutputDebugStringW(
+                    L"[MCV] 単一インスタンス制御用の Mutex を作れませんでした。そのまま起動します。\n");
+            }
+        }
+    }
 
     // 音量スライダー（TRACKBAR_CLASSW）を使うので、コモンコントロールを初期化する。
     INITCOMMONCONTROLSEX commonControls{};
@@ -818,10 +930,20 @@ bool App::OnCreate() {
         return false;
     }
 
-    // ImGui（右クリックメニュー用）。失敗しても本体は止めない
-    // （その場合は右クリックメニューが出なくなるだけ）。
+    // ImGui（右クリックメニュー・各種パネル用）。失敗しても本体は止めない
+    // （メニューバーからの追加やキー操作はそのまま使える）。
+    // ただしパネルを開く操作は使えなくなるので、そのことは最初に知らせる
+    // （知らせないと、メニューを選んでも何も起きない理由が分からなくなる）。
     if (!InitImGui()) {
         OutputDebugStringW(L"[MCV] ImGui の初期化に失敗しました。\n");
+        MessageBoxW(
+            m_hwnd,
+            L"画面内パネル（右クリックメニュー・ソースプロパティなど）の初期化に失敗しました。\n\n"
+            L"映像の表示とメニューバーからのソース追加、キー操作はそのまま使えますが、"
+            L"右クリックメニューや設定パネルは開けません。\n"
+            L"グラフィックドライバーを更新してから、MultiCapView を起動し直してみてください。",
+            L"MultiCapView (MCV)",
+            MB_OK | MB_ICONWARNING);
     }
 
     BOOL darkTitleBar = TRUE;
@@ -834,10 +956,45 @@ bool App::OnCreate() {
         OutputDebugStringW(m_audio.LastError().c_str());
         OutputDebugStringW(L"\n");
     }
+    // 音声出力の喪失・復旧を遷移で検知するための基準を取る。
+    // 起動直後に開始できなかった場合は従来どおりログだけで知らせ、
+    // あとから「喪失した」と二重に知らせないようにする。
+    m_audioWasRunning = m_audio.IsRunning();
+    m_audioOutputGeneration = m_audio.OutputGeneration();
+    m_audio.OutputFormat(m_audioOutputChannels, m_audioOutputSampleRate);
+    m_audioStateKnown = true;
 
     // 二重音防止の設定（退避先と、前回戻せなかった記録）を読む。
     // 退避先は「なし」が既定なので、勝手に有効化はしない。
     m_audioRoute.Load();
+
+    // 前回の終了時に戻せなかった出力先の記録が残っていたら、まず戻す。
+    // 戻さないままにすると、そのアプリの音が仮想デバイスへ出たまま
+    // （スピーカーから聞こえないまま）になってしまう。
+    // アプリが起動していない分は記録に残るので、そのことは知らせておく
+    // （そのアプリを起動してから、メニュー「音声 → 退避中の出力先をすべて元に戻す」
+    //   を選ぶと戻せる。音声を ON にして OFF にしても戻る）。
+    if (m_audioRoute.PendingRecordCount() > 0) {
+        std::wstring report;
+        m_audioRoute.RestoreAll(report);
+        if (m_audioRoute.PendingRecordCount() > 0) {
+            std::wstring message =
+                L"前回、二重音防止で退避したアプリの出力先をまだ戻せていません（" +
+                std::to_wstring(m_audioRoute.PendingRecordCount()) + L" 件）。\n\n";
+            if (!report.empty()) {
+                message += report;
+                message += L"\n";
+            }
+            message +=
+                L"対象のアプリを起動してから、メニュー「音声 → 退避中の出力先をすべて元に戻す」"
+                L"を選んでください。\n"
+                L"戻すまでは、そのアプリの音がスピーカーから聞こえないことがあります。";
+            MessageBoxW(m_hwnd, message.c_str(), L"MultiCapView (MCV)", MB_OK | MB_ICONWARNING);
+        } else if (!report.empty()) {
+            OutputDebugStringW(L"[MCV/audio] 前回の出力先の復元結果:\n");
+            OutputDebugStringW(report.c_str());
+        }
+    }
 
     // 前回のレイアウト（終了時に自動で保存したもの）を読んで、あれば復元する。
     // 見つからないウィンドウ・デバイスは捨てずに待機状態にし、あとで自動で繋ぎ直す。
@@ -892,11 +1049,14 @@ LRESULT App::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     }
 
     // UI（右クリックメニュー・音量パネル・ソースプロパティ）が開いているか。
-    const bool uiActive = m_contextMenuRequested || m_contextMenuOpen ||
-        m_volumeWindow.requested || m_volumeWindow.open ||
-        m_sourceProperties.requested || m_sourceProperties.open ||
-        m_saveProfileWindow.requested || m_saveProfileWindow.open ||
-        m_updateWindow.requested || m_updateWindow.open;
+    // ImGui が使えないときは、パネルは表示されず開く要求も消化されないので、
+    // 「開いている」扱いにしない（扱ってしまうとキー入力が恒久的に効かなくなる）。
+    const bool uiActive = m_imguiReady &&
+        (m_contextMenuRequested || m_contextMenuOpen ||
+         m_volumeWindow.requested || m_volumeWindow.open ||
+         m_sourceProperties.requested || m_sourceProperties.open ||
+         m_saveProfileWindow.requested || m_saveProfileWindow.open ||
+         m_updateWindow.requested || m_updateWindow.open);
 
     // UI を操作している間はキャンバス側のホバー表示を消す
     // （パネルを開いているのにソースの枠・音声ドットが残らないように）。
@@ -909,7 +1069,8 @@ LRESULT App::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     // 外側のクリックは「メニューを閉じる」ためだけに使う。
     // 毎フレーム NewFrame を回しているので WantCaptureMouse は古いまま残らず、
     // パネルが開いていてもキャンバス側（マウスがパネルの上に無いとき）は普通に操作できる。
-    const bool mouseGoesToUi = imguiWantsMouse || m_contextMenuRequested || m_contextMenuOpen;
+    const bool mouseGoesToUi =
+        imguiWantsMouse || (m_imguiReady && (m_contextMenuRequested || m_contextMenuOpen));
 
     switch (message) {
     case WM_CREATE:
@@ -935,6 +1096,25 @@ LRESULT App::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
         // （VB-Cable を後から入れた・抜いたときも、開き直せば一覧が合う）。
         if (reinterpret_cast<HMENU>(wParam) == m_audioRouteMenu) {
             FillAudioRouteMenu(m_audioRouteMenu);
+        }
+        // 「音声」を開くたびに、戻せていない出力先の件数を項目名に出す
+        // （記録が残っていることに、メニューを見ただけで気づけるように）。
+        if (reinterpret_cast<HMENU>(wParam) == m_audioMenu && m_audioMenu != nullptr) {
+            // 記録（pending）には、いま退避中の分も含まれる。
+            // 差し引きが「前回から戻せていない分」の目安になる。
+            const int active = m_audioRoute.ActiveCount();
+            const int leftover = m_audioRoute.PendingRecordCount() - active;
+            std::wstring label = L"退避中の出力先をすべて元に戻す(&R)";
+            if (active > 0 || leftover > 0) {
+                label += L"（退避中 " + std::to_wstring(active) + L" 件";
+                if (leftover > 0) {
+                    label += L"／未復元 " + std::to_wstring(leftover) + L" 件";
+                }
+                label += L"）";
+            }
+            ModifyMenuW(
+                m_audioMenu, kCommandAudioRouteRestoreAll, MF_BYCOMMAND | MF_STRING,
+                kCommandAudioRouteRestoreAll, label.c_str());
         }
         // 「プロファイル」も開くたびに作り直す（保存・削除・追加がすぐ一覧に反映される）。
         if (reinterpret_cast<HMENU>(wParam) == m_profileMenu) {
@@ -1156,9 +1336,14 @@ void App::OnDestroy() {
     CloseSourceVolumeWindow();
     // 二重音防止で逃がしたアプリの出力先を必ず元に戻す。
     // （アプリごとの出力先は Windows が覚えるので、戻さないとそのアプリの音が鳴らなくなる）
+    // 戻せなかった分は記録に残り、次回起動時に知らせるので、ここではログだけ残す。
     {
         std::wstring report;
         m_audioRoute.RestoreAll(report);
+        if (!report.empty()) {
+            OutputDebugStringW(L"[MCV/audio] 終了時に戻せなかった出力先があります:\n");
+            OutputDebugStringW(report.c_str());
+        }
     }
     m_audio.Stop();
     m_sources.clear();
@@ -1200,6 +1385,151 @@ int App::Run() {
     return 0;
 }
 
+// GPU デバイスが失われたことを一度だけ知らせる。
+// デバイスの作り直し（ソースの開き直しまで含む本格再構築）はせず、
+// 起動し直しを促すだけにする。知らせたあとはタイトル表示に状態を残す。
+void App::NotifyDeviceRemovedOnce() {
+    if (m_deviceRemovedNotified) {
+        return;
+    }
+    // ダイアログ表示中に入れ子で呼ばれても二重に出さないよう、先に印を付ける。
+    m_deviceRemovedNotified = true;
+
+    wchar_t code[16]{};
+    swprintf_s(
+        code, L"0x%08X",
+        static_cast<unsigned int>(m_renderer.DeviceRemovedReason()));
+    OutputDebugStringW(L"[MCV] GPU デバイスが失われました (");
+    OutputDebugStringW(code);
+    OutputDebugStringW(L")。起動し直しが必要です。\n");
+    UpdateTitle();
+
+    std::wstring message =
+        L"GPU デバイスが失われました（グラフィックドライバーのリセットなど）。\n"
+        L"このままでは映像の表示を続けられません。\n\n";
+    message += L"理由: ";
+    message += code;
+    message +=
+        L"\n\nMultiCapView を終了して、起動し直してください。\n"
+        L"レイアウトは終了時に保存されるので、起動し直せば配置は戻ります。";
+    MessageBoxW(m_hwnd, message.c_str(), L"MultiCapView (MCV)", MB_OK | MB_ICONERROR);
+}
+
+// 音声出力の喪失・復旧をフレームループで見る。
+// AudioMixer は出力デバイスが使えなくなると IsRunning が false になり、
+// 既定の出力デバイスを開き直して復旧すると true に戻って OutputGeneration が増える。
+// 既定デバイスの切り替えなどでは短時間で自動復旧することが多いので、
+// ダイアログは出さず、ログ＋タイトル表示（＋背面のときだけタスクバーの点滅）で知らせる。
+// ただし復旧時に出力形式が変わっていて、音程がずれるおそれのあるソースがあるときだけ、
+// 対処（音声の OFF → ON）をダイアログで知らせる。
+void App::PollAudioOutputState() {
+    if (!m_initialized || !m_running || !m_audioStateKnown) {
+        return;
+    }
+    const bool running = m_audio.IsRunning();
+    const uint64_t generation = m_audio.OutputGeneration();
+    if (running == m_audioWasRunning && generation == m_audioOutputGeneration) {
+        return;
+    }
+    const bool wasRunning = m_audioWasRunning;
+    const WORD previousChannels = m_audioOutputChannels;
+    const DWORD previousRate = m_audioOutputSampleRate;
+    // 通知の途中で再入しても同じ遷移を二重に知らせないよう、先に状態を進める。
+    m_audioWasRunning = running;
+    m_audioOutputGeneration = generation;
+
+    if (!running) {
+        // 一度も開けていない（世代 0）のは起動時の開始失敗の続きなので知らせない。
+        if (!wasRunning || generation == 0) {
+            return;
+        }
+        m_audioOutputLost = true;
+        const std::wstring error = m_audio.LastError();
+        OutputDebugStringW(L"[MCV/audio] 音声出力が使えなくなりました");
+        if (!error.empty()) {
+            OutputDebugStringW(L": ");
+            OutputDebugStringW(error.c_str());
+        }
+        OutputDebugStringW(L"\n");
+        UpdateTitle();
+        // 背面・最小化のときに気づけるよう、タスクバーボタンを少しだけ点滅させる。
+        if (m_hwnd != nullptr && GetForegroundWindow() != m_hwnd) {
+            FLASHWINFO flash{};
+            flash.cbSize = sizeof(flash);
+            flash.hwnd = m_hwnd;
+            flash.dwFlags = FLASHW_TRAY;
+            flash.uCount = 3;
+            flash.dwTimeout = 0;
+            FlashWindowEx(&flash);
+        }
+        return;
+    }
+
+    // 復旧（喪失を見逃したまま世代だけ進んだ場合もここに来る）。
+    // 出力形式を読み直して、変わっていないか確かめる。
+    // 実際に使う側（キャプチャデバイスのグラフを開くとき）はそのたびに
+    // OutputFormat を読み直しているので、ここでは変化の検知だけを行う。
+    WORD channels = 0;
+    DWORD sampleRate = 0;
+    m_audio.OutputFormat(channels, sampleRate);
+    m_audioOutputChannels = channels;
+    m_audioOutputSampleRate = sampleRate;
+    const bool formatChanged =
+        channels != previousChannels || sampleRate != previousRate;
+    m_audioOutputLost = false;
+    {
+        std::wstring log = L"[MCV/audio] 音声出力が復旧しました（";
+        log += std::to_wstring(channels);
+        log += L" ch / ";
+        log += std::to_wstring(sampleRate);
+        log += L" Hz）\n";
+        OutputDebugStringW(log.c_str());
+    }
+    UpdateTitle();
+
+    if (!formatChanged) {
+        return;
+    }
+    {
+        std::wstring log = L"[MCV/audio] 音声出力の形式が変わりました: ";
+        log += std::to_wstring(previousChannels);
+        log += L" ch / ";
+        log += std::to_wstring(previousRate);
+        log += L" Hz → ";
+        log += std::to_wstring(channels);
+        log += L" ch / ";
+        log += std::to_wstring(sampleRate);
+        log += L" Hz\n";
+        OutputDebugStringW(log.c_str());
+    }
+    // 映像と同じグラフの受け口（外部ソース）は変換が自動で作り直されるが、
+    // それ以外のキャプチャは変換先が開いたときの形式のままなので、
+    // 音程がずれることがある。該当するソースが鳴っているときだけ対処を知らせる。
+    int affected = 0;
+    for (SourceItem const& item : m_sources) {
+        if (item.audioEnabled && !item.audioSharedGraph) {
+            ++affected;
+        }
+    }
+    if (affected == 0) {
+        return;
+    }
+    std::wstring message =
+        L"音声の出力デバイスが復旧しましたが、出力形式が変わりました（";
+    message += std::to_wstring(previousChannels);
+    message += L" ch / ";
+    message += std::to_wstring(previousRate);
+    message += L" Hz → ";
+    message += std::to_wstring(channels);
+    message += L" ch / ";
+    message += std::to_wstring(sampleRate);
+    message +=
+        L" Hz）。\n\n"
+        L"ソースの音声の音程がずれている場合は、そのソースの音声をいったん OFF にして、"
+        L"もう一度 ON にし直してください。";
+    MessageBoxW(m_hwnd, message.c_str(), L"MultiCapView (MCV)", MB_OK | MB_ICONWARNING);
+}
+
 void App::Render() {
     // フレームの途中でメッセージが配送されて Render() が入れ子で呼ばれることがある
     // （WM_TIMER・WM_PAINT・WM_SIZE など）。BeginFrame / EndFrame が入れ子になると
@@ -1210,6 +1540,19 @@ void App::Render() {
     RenderGuard renderGuard(m_rendering);
 
     if (!m_renderer.IsValid()) {
+        return;
+    }
+
+    // 音声出力の喪失・復旧は、最小化中やデバイス消失後でも知らせられるよう、
+    // サイズ判定や描画の前に見る。
+    PollAudioOutputState();
+
+    // GPU デバイスが失われたら BeginFrame が false を返し続けるので、
+    // ここで一度だけ知らせて、メインループが空回りしないよう間隔を空ける
+    // （終了操作などのメッセージ処理はこの間隔で回る）。
+    if (m_renderer.IsDeviceRemoved()) {
+        NotifyDeviceRemovedOnce();
+        Sleep(100);
         return;
     }
 
@@ -1228,6 +1571,14 @@ void App::Render() {
     PollUpdater();
 
     if (!m_renderer.BeginFrame(0.055f, 0.063f, 0.075f, 1.0f)) {
+        // BeginFrame の中でデバイス消失に気づいた場合も、ここで知らせて間隔を空ける。
+        // それ以外（レンダーターゲットが無い等）でも空回りしないよう少し待つ。
+        if (m_renderer.IsDeviceRemoved()) {
+            NotifyDeviceRemovedOnce();
+            Sleep(100);
+        } else {
+            Sleep(15);
+        }
         return;
     }
 
@@ -1577,6 +1928,7 @@ bool App::CreateWindowSourceItem(SourceItem& item, WindowEntry const& entry, boo
     item.audioDeviceName.clear();
 
     // 復元・自動再接続の手がかり（実行ファイル名とタイトル）を覚えておく。
+    // 他の種別の手がかりは消しておく（種別を変えたときに古い相手が残らないように）。
     item.restoreKind = SavedKind::Window;
     item.restoreWindowTitle = entry.title;
     item.restoreWindowExe = entry.processName;
@@ -1585,6 +1937,12 @@ bool App::CreateWindowSourceItem(SourceItem& item, WindowEntry const& entry, boo
         GetWindowThreadProcessId(entry.hwnd, &processId);
         item.restoreWindowExe = ProcessImageName(processId);
     }
+    item.restoreDevicePath.clear();
+    item.restoreDeviceName.clear();
+    item.restoreMonitorDevice.clear();
+    item.restoreMonitorIndex = -1;
+    item.restoreText = TextSettings{};
+    item.restoreText.text.clear();
     item.waiting = false;
     return true;
 }
@@ -1640,6 +1998,7 @@ bool App::CreateMonitorSourceItem(
     item.audioEnabled = false;
 
     // 復元の手がかり（HMONITOR は再起動で変わるので、デバイス名と並び順で覚える）。
+    // 他の種別の手がかりは消しておく（種別を変えたときに古い相手が残らないように）。
     item.restoreKind = SavedKind::Monitor;
     item.restoreMonitorDevice.clear();
     item.restoreMonitorIndex = -1;
@@ -1655,6 +2014,12 @@ bool App::CreateMonitorSourceItem(
             }
         }
     }
+    item.restoreWindowExe.clear();
+    item.restoreWindowTitle.clear();
+    item.restoreDevicePath.clear();
+    item.restoreDeviceName.clear();
+    item.restoreText = TextSettings{};
+    item.restoreText.text.clear();
     item.waiting = false;
     return true;
 }
@@ -1680,6 +2045,10 @@ bool App::CreateTextSourceItem(SourceItem& item, TextSettings const& settings, b
         return false;
     }
 
+    // settings が item.restoreText 自身を指していることがある（待機中の字幕の再接続）ので、
+    // 先に写しを取ってから item 側を書き換える。
+    const TextSettings appliedSettings = settings;
+
     item.capture = std::move(source);
     item.audioDeviceId.clear();
     item.audioDeviceName.clear();
@@ -1687,8 +2056,15 @@ bool App::CreateTextSourceItem(SourceItem& item, TextSettings const& settings, b
     item.audioId = 0;
     item.audioSharedGraph = false;
 
+    // 他の種別の手がかりは消しておく（種別を変えたときに古い相手が残らないように）。
     item.restoreKind = SavedKind::Text;
-    item.restoreText = settings;
+    item.restoreText = appliedSettings;
+    item.restoreWindowExe.clear();
+    item.restoreWindowTitle.clear();
+    item.restoreDevicePath.clear();
+    item.restoreDeviceName.clear();
+    item.restoreMonitorDevice.clear();
+    item.restoreMonitorIndex = -1;
     item.waiting = false;
     return true;
 }
@@ -1875,9 +2251,16 @@ bool App::CreateDeviceSourceItem(
     item.audioId = externalAudioId;
     item.audioSharedGraph = sharedAudio;
     // 復元・自動再接続の手がかり（DevicePath と表示名）。
+    // 他の種別の手がかりは消しておく（種別を変えたときに古い相手が残らないように）。
     item.restoreKind = SavedKind::CaptureDevice;
     item.restoreDevicePath = entry.devicePath;
     item.restoreDeviceName = entry.friendlyName;
+    item.restoreWindowExe.clear();
+    item.restoreWindowTitle.clear();
+    item.restoreMonitorDevice.clear();
+    item.restoreMonitorIndex = -1;
+    item.restoreText = TextSettings{};
+    item.restoreText.text.clear();
     item.waiting = false;
     // 音声を ON で追加する場合は、ミュートを外してそのまま鳴らす。
     item.audioEnabled = audioEnabled && externalAudioId != 0;
@@ -2030,6 +2413,20 @@ void App::ShutdownImGui() {
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();
     m_imguiReady = false;
+}
+
+// ImGui が使えない状態でパネルを開こうとしたときの案内。
+// 開く要求（requested）は立てない。立てたまま表示されないと、
+// 「パネルが開いている」扱いが残ってキー入力や自動再接続が止まってしまうため。
+void App::NotifyImGuiUnavailable() {
+    MessageBoxW(
+        m_hwnd,
+        L"画面内パネル（右クリックメニュー・ソースプロパティなど）が使えない状態です。\n\n"
+        L"起動時に初期化に失敗しています。グラフィックドライバーを更新してから、"
+        L"MultiCapView を起動し直してみてください。\n"
+        L"メニューバーからのソース追加とキー操作はそのまま使えます。",
+        L"MultiCapView (MCV)",
+        MB_OK | MB_ICONWARNING);
 }
 
 // ImGui がマウスを持っているか（ポップアップ・パネルの上、またはそのドラッグ中）。
@@ -2252,8 +2649,10 @@ void App::OnCommand(UINT commandId) {
 void App::OnKeyDown(WPARAM key) {
     // ImGui のメニューやパネルが開いている間は、キー（矢印・Enter・Esc）は ImGui 側のもの。
     // 裏で Delete や Ctrl+↑ が効いてしまわないようにする。
-    if (m_contextMenuOpen || m_volumeWindow.open || m_sourceProperties.open ||
-        m_updateWindow.open) {
+    // ImGui が使えないときはパネル自体が出ないので、キー操作を止めない。
+    if (m_imguiReady &&
+        (m_contextMenuOpen || m_volumeWindow.open || m_sourceProperties.open ||
+         m_updateWindow.open)) {
         return;
     }
 
@@ -2709,6 +3108,14 @@ void App::UpdateTitle() {
             title += L"）";
         }
     }
+    // 音声出力の喪失中・GPU デバイス消失中は、ダイアログを閉じたあとも
+    // 状態が分かるようタイトルに残す。
+    if (m_audioOutputLost) {
+        title += L" ｜ 音声出力: 停止中（再接続中）";
+    }
+    if (m_renderer.IsDeviceRemoved()) {
+        title += L" ｜ GPUデバイス消失（要再起動）";
+    }
     // 今どの補間モードで描いているかが分かるようにしておく
     title += L" ｜ 補間: ";
     title += ScaleModeShortLabel(m_renderer.GetScaleMode());
@@ -3105,7 +3512,7 @@ void App::StartSourceAudio(int index, bool quiet) {
         // 二重音防止: キャプチャを始める前に、アプリの出力先を退避先へ逃がしておく。
         // （鳴らしながら出力先を変えると、アプリ側の音声セッションが作り直されて
         //   取り込みが途切れることがあるため。失敗しても音声は普通に鳴る）
-        RouteSourceAudioOutput(item);
+        RouteSourceAudioOutput(item, quiet);
 
         std::wstring error;
         const uint64_t id = m_audio.AddSource(processId, error);
@@ -3406,7 +3813,7 @@ void App::StopSourceAudio(SourceItem& item, bool releaseSharedAudio) {
 // 依存せずに取れるので、MCV からは 1 つだけ鳴り、二重に聞こえない。
 // ---------------------------------------------------------------------------
 
-void App::RouteSourceAudioOutput(SourceItem& item) {
+void App::RouteSourceAudioOutput(SourceItem& item, bool quiet) {
     if (item.audioOutputRouted || !item.capture) {
         return;
     }
@@ -3421,34 +3828,79 @@ void App::RouteSourceAudioOutput(SourceItem& item) {
     std::wstring reason;
     if (m_audioRoute.Redirect(processId, reason)) {
         item.audioOutputRouted = true;
+        // 戻すときに相手を取り違えないよう、逃がした相手を覚えておく
+        // （ウィンドウが閉じた後など、capture から ID が取れない場合でも戻せるように）。
+        item.audioRoutedProcessId = processId;
+        // 復元記録が上限に近づくと、古い記録が押し出されて消えることがある。
+        // 上限そのものは AudioRoute 側の管理なので、ここではログで気づけるようにだけする。
+        if (m_audioRoute.PendingRecordCount() >= 16) {
+            OutputDebugStringW(
+                L"[MCV/audio] 出力先の復元記録が上限付近です。古い記録が消える可能性があります。\n");
+        }
         return;
     }
 
     // 切り替えられなくても、音声そのもの（プロセスループバック）は普通に取れて鳴る。
-    // 二重に聞こえるだけなので、メッセージは出さずにログだけ残す。
+    // ただし二重に聞こえる状態になるので、手動で音声を ON にしたときは一度だけ知らせる
+    // （復元・自動再接続のときや、すでに知らせた後はログだけにする）。
     OutputDebugStringW(L"[MCV/audio] 二重音防止で出力先を退避できませんでした: ");
     OutputDebugStringW(reason.c_str());
     OutputDebugStringW(L"\n");
+    if (!quiet && !m_audioRouteFailureNotified) {
+        m_audioRouteFailureNotified = true;
+        std::wstring message =
+            L"二重音防止のためアプリの出力先を退避しようとしましたが、切り替えられませんでした。\n\n";
+        if (!reason.empty()) {
+            message += reason;
+            message += L"\n\n";
+        }
+        message +=
+            L"音声そのものは鳴りますが、元のアプリと MultiCapView の両方から聞こえて"
+            L"二重になることがあります。\n"
+            L"メニュー「音声 → 二重音防止の出力退避先」の設定を確認してみてください。";
+        MessageBoxW(m_hwnd, message.c_str(), L"MultiCapView (MCV)", MB_OK | MB_ICONWARNING);
+    }
 }
 
 void App::UnrouteSourceAudioOutput(SourceItem& item) {
     if (!item.audioOutputRouted) {
         return;
     }
-    item.audioOutputRouted = false;
-    if (!item.capture) {
-        return;
+    // 逃がしたときに覚えた相手へ戻す。capture がもう無い・ID が取れない場合でも、
+    // 印だけ消して戻し損ねる（記録が静かに残る／消える）ことがないようにする。
+    DWORD processId = item.audioRoutedProcessId;
+    if (processId == 0 && item.capture) {
+        processId = item.capture->ProcessId();
     }
-    const DWORD processId = item.capture->ProcessId();
+    item.audioOutputRouted = false;
+    item.audioRoutedProcessId = 0;
     if (processId != 0) {
         m_audioRoute.Restore(processId);
+    } else {
+        OutputDebugStringW(
+            L"[MCV/audio] 退避した相手が分からないため、出力先を戻せませんでした。"
+            L"メニュー「音声 → 退避中の出力先をすべて元に戻す」で戻してください。\n");
     }
 }
 
 void App::ChooseAudioRouteDestination(std::wstring deviceId, std::wstring friendlyName) {
     const bool saved = m_audioRoute.SetTarget(std::move(deviceId), std::move(friendlyName));
+    // 退避先を変えたら、退避に失敗したときの案内はもう一度出してよいことにする。
+    m_audioRouteFailureNotified = false;
     if (!saved) {
+        // 保存できないと、退避先だけでなく「戻すための記録」も次回へ残らない。
+        // 静かに失われないよう、その場で知らせる。
         OutputDebugStringW(L"[MCV/audio] 二重音防止の設定を mcv_settings.ini に保存できませんでした\n");
+        std::wstring message =
+            L"二重音防止の設定を保存できませんでした。\n\n"
+            L"この起動中は設定が有効ですが、MultiCapView を終了すると退避先の設定と、"
+            L"出力先を元に戻すための記録が残らないことがあります。\n"
+            L"MultiCapView.exe のあるフォルダーへ書き込めるか確認してみてください"
+            L"（Program Files の中など、書き込みできない場所では保存できません）。";
+        if (!m_audioRoute.SettingsPath().empty()) {
+            message += L"\n\nファイル: " + m_audioRoute.SettingsPath();
+        }
+        MessageBoxW(m_hwnd, message.c_str(), L"MultiCapView (MCV)", MB_OK | MB_ICONWARNING);
     }
 
     // すでに音声を出しているソースの「逃がしている」印を、実際の状態に合わせる。
@@ -3465,6 +3917,7 @@ void App::ChooseAudioRouteDestination(std::wstring deviceId, std::wstring friend
             RouteSourceAudioOutput(item);
         }
         item.audioOutputRouted = m_audioRoute.IsRedirected(processId);
+        item.audioRoutedProcessId = item.audioOutputRouted ? processId : 0;
     }
     UpdateTitle();
 }
@@ -3524,22 +3977,36 @@ void App::FillAudioRouteMenu(HMENU menu) {
 void App::RestoreAllAudioRoutes() {
     std::wstring report;
     const int restored = m_audioRoute.RestoreAll(report);
-    // ソース側の印も戻す（音声は ON のままなので、次に OFF にしても何もしない）。
-    for (SourceItem& item : m_sources) {
-        item.audioOutputRouted = false;
+    // すべて戻せたときだけ、ソース側の印も戻す（音声は ON のままなので、次に OFF にしても何もしない）。
+    // 戻せなかった分があるときは印を残しておく。印を消してしまうと、音声を OFF にしたときに
+    // もう一度戻しに行く機会が無くなり、記録だけが静かに残ってしまうため。
+    if (report.empty()) {
+        for (SourceItem& item : m_sources) {
+            item.audioOutputRouted = false;
+            item.audioRoutedProcessId = 0;
+        }
     }
 
     std::wstring message;
     if (restored > 0) {
         message = L"アプリの出力先を " + std::to_wstring(restored) + L" 件、元に戻しました。";
-    } else {
+    } else if (report.empty()) {
         message = L"戻す必要のある出力先はありませんでした。";
+    } else {
+        message = L"出力先を元に戻せませんでした。";
     }
     if (!report.empty()) {
         message += L"\n\n";
         message += report;
+        message +=
+            L"\n戻せなかった分は記録に残っています。対象のアプリを起動してから、"
+            L"もう一度このメニューを選んでみてください。";
     }
-    MessageBoxW(m_hwnd, message.c_str(), L"MultiCapView (MCV)", MB_OK | MB_ICONINFORMATION);
+    MessageBoxW(
+        m_hwnd,
+        message.c_str(),
+        L"MultiCapView (MCV)",
+        MB_OK | (report.empty() ? MB_ICONINFORMATION : MB_ICONWARNING));
 }
 
 int App::CountAudioSources() const {
@@ -3560,6 +4027,10 @@ int App::CountAudioSources() const {
 
 void App::ShowSourceVolumeWindow(int index) {
     if (index < 0 || static_cast<size_t>(index) >= m_sources.size()) {
+        return;
+    }
+    if (!m_imguiReady) {
+        NotifyImGuiUnavailable();
         return;
     }
 
@@ -3707,6 +4178,10 @@ void App::BuildVolumePanel() {
 // ---------------------------------------------------------------------------
 
 void App::ShowSourceProperties(int index, SourceKind initialKind) {
+    if (!m_imguiReady) {
+        NotifyImGuiUnavailable();
+        return;
+    }
     if (m_sourceProperties.open || m_sourceProperties.requested) {
         CloseSourcePropertiesWindow();
     }
@@ -4104,6 +4579,21 @@ void App::CopySourceLayout(SourceItem const& from, SourceItem& to) {
     to.audioVolume = from.audioVolume;
 }
 
+// 復元情報（「このソースは何を映していたか」）を丸ごと引き継ぐ。
+// ソースプロパティで種別や相手を変えたときは、新しく開いた側（replacement）の
+// 復元情報を元のソースへ移すこと。移し忘れると、切断して待機に入ったときに
+// 古い種別・古い相手へ自動再接続してしまう。
+void App::CopyRestoreInfo(SourceItem const& from, SourceItem& to) {
+    to.restoreKind = from.restoreKind;
+    to.restoreWindowExe = from.restoreWindowExe;
+    to.restoreWindowTitle = from.restoreWindowTitle;
+    to.restoreDevicePath = from.restoreDevicePath;
+    to.restoreDeviceName = from.restoreDeviceName;
+    to.restoreMonitorDevice = from.restoreMonitorDevice;
+    to.restoreMonitorIndex = from.restoreMonitorIndex;
+    to.restoreText = from.restoreText;
+}
+
 // 設定を適用する（index < 0 なら新しく追加）。
 // 映像の取り込み元が変わらないときは、キャプチャは開き直さずに音声の設定だけ変える。
 bool App::ApplySourceSettings(int index, SourceSettings const& settings) {
@@ -4195,11 +4685,34 @@ bool App::ApplySourceSettings(int index, SourceSettings const& settings) {
                 item.capture->Stop();
             }
             item.capture = std::move(replacement.capture);
+            // 復元情報も新しい相手のものへ差し替える
+            // （移し忘れると、切断後に古い種別・古い相手へ再接続してしまう）。
+            CopyRestoreInfo(replacement, item);
             item.audioId = 0;
             item.audioDeviceId.clear();
             item.audioDeviceName.clear();
             item.audioSharedGraph = false;
             item.audioEnabled = false;
+        } else {
+            // 同じウィンドウのままでも、復元情報は今の設定に合わせておく
+            // （以前の種別変更で古い情報が残っている場合に備える）。
+            item.restoreKind = SavedKind::Window;
+            if (!settings.windowTitle.empty()) {
+                item.restoreWindowTitle = settings.windowTitle;
+            }
+            const DWORD processId = windowSource->ProcessId();
+            if (processId != 0) {
+                const std::wstring exe = ProcessImageName(processId);
+                if (!exe.empty()) {
+                    item.restoreWindowExe = exe;
+                }
+            }
+            item.restoreDevicePath.clear();
+            item.restoreDeviceName.clear();
+            item.restoreMonitorDevice.clear();
+            item.restoreMonitorIndex = -1;
+            item.restoreText = TextSettings{};
+            item.restoreText.text.clear();
         }
 
         if (settings.audioEnabled != item.audioEnabled) {
@@ -4226,11 +4739,35 @@ bool App::ApplySourceSettings(int index, SourceSettings const& settings) {
                 item.capture->Stop();
             }
             item.capture = std::move(replacement.capture);
+            CopyRestoreInfo(replacement, item);
             item.audioId = 0;
             item.audioDeviceId.clear();
             item.audioDeviceName.clear();
             item.audioSharedGraph = false;
             item.audioEnabled = false;
+        } else {
+            // 同じディスプレイのままでも、復元情報は今の設定に合わせておく。
+            item.restoreKind = SavedKind::Monitor;
+            item.restoreMonitorDevice.clear();
+            item.restoreMonitorIndex = -1;
+            MONITORINFOEXW info{};
+            info.cbSize = sizeof(info);
+            if (GetMonitorInfoW(settings.monitor, &info)) {
+                item.restoreMonitorDevice = info.szDevice;
+                const std::vector<MonitorEntry> monitors = EnumerateMonitors();
+                for (size_t i = 0; i < monitors.size(); ++i) {
+                    if (monitors[i].monitor == settings.monitor) {
+                        item.restoreMonitorIndex = static_cast<int>(i);
+                        break;
+                    }
+                }
+            }
+            item.restoreWindowExe.clear();
+            item.restoreWindowTitle.clear();
+            item.restoreDevicePath.clear();
+            item.restoreDeviceName.clear();
+            item.restoreText = TextSettings{};
+            item.restoreText.text.clear();
         }
     } else if (settings.kind == SourceKind::Text) {
         // すでに字幕のソースなら、作り直さずにテクスチャだけを更新する
@@ -4238,6 +4775,16 @@ bool App::ApplySourceSettings(int index, SourceSettings const& settings) {
         if (auto* textSource = dynamic_cast<TextSource*>(item.capture.get())) {
             textSource->UpdateSettings(settings.text);
             item.audioEnabled = false;
+            // 復元情報も今の字幕設定に合わせておく
+            // （以前の種別変更で古い情報が残っている場合に備える）。
+            item.restoreKind = SavedKind::Text;
+            item.restoreText = settings.text;
+            item.restoreWindowExe.clear();
+            item.restoreWindowTitle.clear();
+            item.restoreDevicePath.clear();
+            item.restoreDeviceName.clear();
+            item.restoreMonitorDevice.clear();
+            item.restoreMonitorIndex = -1;
         } else {
             SourceItem replacement;
             CopySourceLayout(item, replacement);
@@ -4249,6 +4796,7 @@ bool App::ApplySourceSettings(int index, SourceSettings const& settings) {
                 item.capture->Stop();
             }
             item.capture = std::move(replacement.capture);
+            CopyRestoreInfo(replacement, item);
             item.audioId = 0;
             item.audioDeviceId.clear();
             item.audioDeviceName.clear();
@@ -4260,6 +4808,18 @@ bool App::ApplySourceSettings(int index, SourceSettings const& settings) {
         const bool sameDevice = deviceSource != nullptr && !settings.devicePath.empty() &&
                                 deviceSource->DevicePath() == settings.devicePath;
         if (sameDevice) {
+            // 同じデバイスのままでも、復元情報は今の設定に合わせておく
+            // （表示名が古いままだと、DevicePath が変わったときに別の同名デバイスへ繋ぎかねない）。
+            item.restoreKind = SavedKind::CaptureDevice;
+            item.restoreDevicePath = settings.devicePath;
+            item.restoreDeviceName =
+                settings.deviceName.empty() ? settings.devicePath : settings.deviceName;
+            item.restoreWindowExe.clear();
+            item.restoreWindowTitle.clear();
+            item.restoreMonitorDevice.clear();
+            item.restoreMonitorIndex = -1;
+            item.restoreText = TextSettings{};
+            item.restoreText.text.clear();
             if (settings.audioDeviceId != item.audioDeviceId) {
                 SetSourceAudioDevice(index, settings.audioDeviceId, settings.audioDeviceName);
             }
@@ -4286,6 +4846,7 @@ bool App::ApplySourceSettings(int index, SourceSettings const& settings) {
                 item.capture->Stop();
             }
             item.capture = std::move(replacement.capture);
+            CopyRestoreInfo(replacement, item);
             // 新しい受け口の音声をこのソースへ引き継ぐ（受け口を二重に片付けないように 0 にする）。
             item.audioId = replacement.audioId;
             item.audioDeviceId = replacement.audioDeviceId;
@@ -4308,8 +4869,12 @@ bool App::ApplySourceSettings(int index, SourceSettings const& settings) {
     }
 
     // 待機中だったソースを設定し直して繋がったら、待機を終える。
+    // 待機中の音声の予定や再挑戦の時刻も、今の状態に合わせて片付けておく
+    // （古い予定が残ると、次に待機へ入ったときに意図しない音声復帰の元になる）。
     if (item.capture) {
         item.waiting = false;
+        item.waitingAudio = item.audioEnabled;
+        item.retryAfterTick = 0;
     }
 
     if (item.canvasFit) {
@@ -5175,6 +5740,10 @@ void App::ApplyProfile(std::wstring const& name) {
 // ---------------------------------------------------------------------------
 
 void App::ShowSaveProfileWindow() {
+    if (!m_imguiReady) {
+        NotifyImGuiUnavailable();
+        return;
+    }
     m_saveProfileWindow = SaveProfileWindow{};
 
     // すでにプロファイルを適用しているならその名前、そうでなければ連番の仮の名前。
@@ -5441,7 +6010,9 @@ void App::CheckWaitingSources() {
     if (m_dragIndex >= 0 || m_menuLoopDepth > 0 || m_sizeMoveDepth > 0) {
         return; // 操作の邪魔をしない（次のタイマーでまた見る）
     }
-    if (m_contextMenuOpen || m_volumeWindow.open || m_sourceProperties.open || m_saveProfileWindow.open) {
+    if (m_imguiReady &&
+        (m_contextMenuOpen || m_volumeWindow.open || m_sourceProperties.open ||
+         m_saveProfileWindow.open)) {
         return;
     }
 
@@ -5598,6 +6169,7 @@ bool App::TryStartSource(SourceItem& item) {
         const std::vector<WindowEntry> windows = EnumerateCapturableWindows(m_hwnd);
 
         // まず「実行ファイル名＋タイトル」で一致するもの、無ければ「実行ファイル名」で探す。
+        // 候補が複数あるときは選ばずに待機のままにする（別のウィンドウを映す事故を防ぐため）。
         const int chosen = FindWindowRowFor(windows, item.restoreWindowExe, item.restoreWindowTitle);
         if (chosen < 0) {
             return false;
@@ -5624,9 +6196,12 @@ void App::MoveSourceToWaiting(size_t index) {
     }
 
     // 先に「何を映していたか」を覚えてから、キャプチャを閉じる。
+    // 種別（restoreKind）も今映していたものに合わせ、他の種別の手がかりは消す。
+    // ここを古いままにすると、種別を変えたソースが切断後に古い相手へ再接続してしまう。
     if (item.capture) {
         switch (SourceItemKind(item)) {
         case SourceKind::Window:
+            item.restoreKind = SavedKind::Window;
             if (!item.capture->Title().empty()) {
                 item.restoreWindowTitle = item.capture->Title();
             }
@@ -5639,26 +6214,67 @@ void App::MoveSourceToWaiting(size_t index) {
                     }
                 }
             }
+            item.restoreDevicePath.clear();
+            item.restoreDeviceName.clear();
+            item.restoreMonitorDevice.clear();
+            item.restoreMonitorIndex = -1;
+            item.restoreText = TextSettings{};
+            item.restoreText.text.clear();
             break;
         case SourceKind::CaptureDevice:
+            item.restoreKind = SavedKind::CaptureDevice;
             if (auto* deviceSource = dynamic_cast<VideoDeviceSource*>(item.capture.get())) {
                 if (!deviceSource->DevicePath().empty()) {
                     item.restoreDevicePath = deviceSource->DevicePath();
                 }
+                if (!deviceSource->Title().empty()) {
+                    item.restoreDeviceName = deviceSource->Title();
+                }
             }
+            item.restoreWindowExe.clear();
+            item.restoreWindowTitle.clear();
+            item.restoreMonitorDevice.clear();
+            item.restoreMonitorIndex = -1;
+            item.restoreText = TextSettings{};
+            item.restoreText.text.clear();
             break;
         case SourceKind::Monitor:
+            item.restoreKind = SavedKind::Monitor;
             if (auto* monitorSource = dynamic_cast<CaptureSource*>(item.capture.get())) {
                 HMONITOR monitor = monitorSource->TargetMonitor();
                 MONITORINFOEXW info{};
                 info.cbSize = sizeof(info);
                 if (monitor != nullptr && GetMonitorInfoW(monitor, &info)) {
                     item.restoreMonitorDevice = info.szDevice;
+                    item.restoreMonitorIndex = -1;
+                    const std::vector<MonitorEntry> monitors = EnumerateMonitors();
+                    for (size_t i = 0; i < monitors.size(); ++i) {
+                        if (monitors[i].monitor == monitor) {
+                            item.restoreMonitorIndex = static_cast<int>(i);
+                            break;
+                        }
+                    }
                 }
             }
+            item.restoreWindowExe.clear();
+            item.restoreWindowTitle.clear();
+            item.restoreDevicePath.clear();
+            item.restoreDeviceName.clear();
+            item.restoreText = TextSettings{};
+            item.restoreText.text.clear();
             break;
         case SourceKind::Text:
         default:
+            item.restoreKind = SavedKind::Text;
+            if (auto* textSource = dynamic_cast<TextSource*>(item.capture.get())) {
+                item.restoreText = textSource->Settings();
+            }
+            item.restoreWindowExe.clear();
+            item.restoreWindowTitle.clear();
+            item.restoreDevicePath.clear();
+            item.restoreDeviceName.clear();
+            item.restoreMonitorDevice.clear();
+            item.restoreMonitorIndex = -1;
             break;
         }
     }
@@ -5729,6 +6345,11 @@ void App::BuildWaitingOverlay() {
 // ---------------------------------------------------------------------------
 
 void App::StartUpdateCheck(bool manual) {
+    if (manual && !m_imguiReady) {
+        // 結果を表示するパネルが出せないので、確認自体を始めずに理由を知らせる。
+        NotifyImGuiUnavailable();
+        return;
+    }
     // 確認中なら、メニューから頼まれたことを覚えておくだけ（結果は PollUpdater が拾う）。
     if (m_updater.Status() == AppUpdater::CheckStatus::Checking) {
         m_manualUpdateCheck = m_manualUpdateCheck || manual;
@@ -5798,6 +6419,13 @@ void App::PollUpdater() {
 }
 
 void App::ShowUpdateWindow(UpdatePanelMode mode) {
+    if (!m_imguiReady) {
+        // パネルが出せないので、開く要求は立てない（立てたまま残るとキー入力が止まる）。
+        // 起動時の自動確認で勝手にダイアログは出さず、ログだけ残す。
+        // メニューから確認した場合は StartUpdateCheck 側で知らせる。
+        OutputDebugStringW(L"[MCV] ImGui が使えないため、アップデートのパネルを表示できません。\n");
+        return;
+    }
     UpdateWindowState& state = m_updateWindow;
     state.requested = true;
     state.mode = mode;
@@ -5991,10 +6619,15 @@ void App::ApplyDownloadedUpdate() {
 
     // 退避中の音声出力先を元に戻し、いまのレイアウトを保存してから終了する。
     // （差し替え役は、このプロセスが終わるのを待ってから exe を上書きして起動し直す）
+    // 戻せなかった分は記録に残り、更新後の起動時に知らせるので、ここではログだけ残す。
     SaveSessionLayout();
     {
         std::wstring report;
         m_audioRoute.RestoreAll(report);
+        if (!report.empty()) {
+            OutputDebugStringW(L"[MCV/audio] 更新前に戻せなかった出力先があります:\n");
+            OutputDebugStringW(report.c_str());
+        }
     }
     m_running = false;
     DestroyWindow(m_hwnd);

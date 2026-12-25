@@ -2,6 +2,8 @@
 //
 // - 起動時（とメニューの「ヘルプ → アップデートを確認」）に GitHub の最新リリースを調べる
 // - 新しいバージョンがあれば、ダウンロード → SHA-256 の検証 → 再起動して差し替えまで行う
+// - 取得先は GitHub 系ホストだけに限り、リダイレクト先も含めて検証する
+// - 差し替え時は旧版を .bak へ退避し、新版が起動直後に落ちたら旧版へ戻す
 // - 外部ライブラリは使わない（WinHTTP で通信、BCrypt でハッシュ）
 #pragma once
 
@@ -96,7 +98,9 @@ public:
     bool LaunchUpdateWorker(std::wstring& error);
 
     // --- 起動時の後片付け / 更新の実行 ---
-    // 失敗した更新の残り（MultiCapView.exe.new など）や、--cleanup-update <path> を消す。
+    // 失敗した更新の残り（MultiCapView.exe.new など）を消す。
+    // --cleanup-update <path> は、自 exe のフォルダーか更新用の一時フォルダーにある
+    // 決まった名前の残骸だけを消す（任意パスの削除には使えない）。
     static void CleanupStaleUpdateFiles();
     // コマンドラインに --apply-update があれば、差し替えを実行して終了コードを入れる。
     // 処理したら true（呼び出し側はすぐ終了する）。
