@@ -245,6 +245,15 @@ public:
         m_items.emplace_back(std::move(key), std::move(value));
     }
 
+    bool Has(std::string const& key) const {
+        for (auto const& item : m_items) {
+            if (item.first == key) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     std::string Get(std::string const& key, std::string const& fallback = std::string()) const {
         for (auto const& item : m_items) {
             if (item.first == key) {
@@ -516,6 +525,30 @@ std::wstring NormalizeName(std::wstring const& name) {
     return trimmed;
 }
 
+// 読み込めなかった元のファイルを .bak へ複写して残す（上書き保存の前に呼ぶ）。
+// 既に .bak がある場合は .bak.1、.bak.2 … と空いている名前を使う。
+// 複写できたら true で、退避先を backupPath に入れる。
+bool BackupUnreadableFile(std::filesystem::path const& target, std::wstring& backupPath) {
+    for (int i = 0; i < 100; ++i) {
+        std::filesystem::path candidate = target;
+        candidate += (i == 0) ? std::filesystem::path(L".bak")
+                              : std::filesystem::path(L".bak." + std::to_wstring(i));
+        std::error_code error;
+        if (std::filesystem::exists(candidate, error)) {
+            continue;
+        }
+        if (error) {
+            return false;
+        }
+        if (std::filesystem::copy_file(target, candidate, error) && !error) {
+            backupPath = candidate.wstring();
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
 } // namespace
 
 std::wstring ProfileStore::DefaultPath() {
@@ -542,6 +575,8 @@ bool ProfileStore::Load(std::wstring const& path) {
     m_names.clear();
     m_layouts.clear();
     m_lastError.clear();
+    m_loadFailed = false;
+    m_backupPath.clear();
 
     if (path.empty()) {
         return true; // 保存先が分からない（設定は読まない）
@@ -549,17 +584,30 @@ bool ProfileStore::Load(std::wstring const& path) {
 
     const std::filesystem::path filePath(path);
     std::error_code error;
-    if (!std::filesystem::exists(filePath, error)) {
+    const bool fileExists = std::filesystem::exists(filePath, error);
+    if (error) {
+        // 有るかどうかすら分からないまま空で上書きしないよう、失敗として扱う。
+        m_loadFailed = true;
+        m_lastError = L"プロファイルのファイルを確認できませんでした。";
+        return false;
+    }
+    if (!fileExists) {
         return true; // まだ一度も保存していない
     }
 
     std::ifstream input(filePath, std::ios::binary);
     if (!input) {
+        m_loadFailed = true;
         m_lastError = L"プロファイルのファイルを開けませんでした。";
         return false;
     }
     const std::string text(
         (std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    if (input.bad()) {
+        m_loadFailed = true;
+        m_lastError = L"プロファイルのファイルを読み込めませんでした。";
+        return false;
+    }
 
     KeyValueMap map;
     size_t position = 0;
@@ -604,6 +652,15 @@ bool ProfileStore::Load(std::wstring const& path) {
         map.Add(std::move(key), line.substr(equals + 1));
     }
 
+    // 保存したファイルには必ず version / profile.count / session.valid の
+    // どれかが入っている。どれも無い（空ファイルを含む）場合は、
+    // 壊れているとみなして空の状態で上書きしないようにする。
+    if (!map.Has("version") && !map.Has("profile.count") && !map.Has("session.valid")) {
+        m_loadFailed = true;
+        m_lastError = L"プロファイルの内容を読み取れませんでした（壊れている可能性があります）。";
+        return false;
+    }
+
     SavedLayout session;
     if (ReadLayout(map, "session", session)) {
         m_lastSession = std::move(session);
@@ -623,6 +680,14 @@ bool ProfileStore::Load(std::wstring const& path) {
         m_names.push_back(name);
         m_layouts.push_back(std::move(layout));
     }
+    if (count > 0 && m_names.empty()) {
+        // プロファイルがあるはずなのに 1 件も読めなかった場合も、
+        // 空で上書きして消してしまわないよう失敗として扱う。
+        m_lastSession = SavedLayout{};
+        m_loadFailed = true;
+        m_lastError = L"保存されていたプロファイルを読み取れませんでした（壊れている可能性があります）。";
+        return false;
+    }
     return true;
 }
 
@@ -631,6 +696,28 @@ bool ProfileStore::Save(std::wstring const& path) const {
     if (path.empty()) {
         m_lastError = L"保存先のフォルダーが分かりませんでした。";
         return false;
+    }
+
+    if (m_loadFailed && path == m_path) {
+        // 読み込めなかった元のファイルを、空の状態で上書きして消さない。
+        // 先に .bak へ退避し、退避できない場合は保存自体をやめる。
+        const std::filesystem::path target(path);
+        std::error_code error;
+        const bool fileExists = std::filesystem::exists(target, error);
+        if (error) {
+            m_lastError = L"読み込めなかったプロファイルを確認できなかったため、上書き保存をやめました。";
+            return false;
+        }
+        if (fileExists) {
+            std::wstring backupPath;
+            if (!BackupUnreadableFile(target, backupPath)) {
+                m_lastError =
+                    L"読み込めなかったプロファイルを退避（.bak への複写）できなかったため、上書き保存をやめました。";
+                return false;
+            }
+            m_backupPath = backupPath;
+        }
+        m_loadFailed = false;
     }
 
     std::string out;

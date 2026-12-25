@@ -109,6 +109,9 @@ public:
     static std::wstring DefaultPath();
 
     // ファイルを読む。無ければ空の状態で true を返す（初回起動のときも失敗にしない）。
+    // ファイルがあるのに読めない・内容を読み取れない場合は false を返し、
+    // LoadFailed() が true になる。その場合 Save() は元のファイルを
+    // .bak へ退避してからでないと上書きしない（退避できなければ保存しない）。
     bool Load(std::wstring const& path);
     bool Save(std::wstring const& path) const;
     bool LoadDefault();
@@ -129,6 +132,10 @@ public:
 
     std::wstring const& LastError() const noexcept { return m_lastError; }
     std::wstring const& Path() const noexcept { return m_path; }
+    // 直近の Load() で、ファイルがあるのに読み込めなかったか。
+    bool LoadFailed() const noexcept { return m_loadFailed; }
+    // 読み込み失敗した元のファイルを退避した先（Save() で退避した後に分かる）。
+    std::wstring const& BackupPath() const noexcept { return m_backupPath; }
 
 private:
     std::wstring m_path;
@@ -136,6 +143,9 @@ private:
     std::vector<std::wstring> m_names;
     std::vector<SavedLayout> m_layouts; // m_names と同じ並び
     mutable std::wstring m_lastError;
+    // Save()（const）の中で退避が済んだら下ろすので mutable。
+    mutable bool m_loadFailed = false;
+    mutable std::wstring m_backupPath;
 };
 
 } // namespace mcv

@@ -841,7 +841,21 @@ bool App::OnCreate() {
 
     // 前回のレイアウト（終了時に自動で保存したもの）を読んで、あれば復元する。
     // 見つからないウィンドウ・デバイスは捨てずに待機状態にし、あとで自動で繋ぎ直す。
-    m_profiles.LoadDefault();
+    if (!m_profiles.LoadDefault()) {
+        // 読み込めなかったプロファイルを空の状態で上書き消去しないよう、
+        // その旨を知らせる（保存時は元のファイルを .bak へ退避してから書く）。
+        std::wstring message = m_profiles.LastError();
+        if (message.empty()) {
+            message = L"プロファイルを読み込めませんでした。";
+        }
+        message += L"\n\n保存されていたレイアウトとプロファイルは復元せずに起動します。"
+                   L"\n元のファイルはそのまま残し、次に保存するときに .bak へ退避してから書き直します"
+                   L"（退避できない場合は保存しません）。";
+        if (!m_profiles.Path().empty()) {
+            message += L"\n\nファイル: " + m_profiles.Path();
+        }
+        MessageBoxW(m_hwnd, message.c_str(), L"MultiCapView (MCV)", MB_OK | MB_ICONWARNING);
+    }
     RestoreSessionLayout();
 
     // ここまで済んだら、終了時にレイアウトを保存してよい。
@@ -5086,6 +5100,13 @@ void App::SaveSessionLayout() {
         OutputDebugStringW(L"[MCV/profile] 前回のレイアウトを保存できませんでした: ");
         OutputDebugStringW(m_profiles.LastError().c_str());
         OutputDebugStringW(L"\n");
+        // 終了時の保存失敗が無言で消えないよう知らせる。
+        // WM_DESTROY の中から呼ばれることもあるので、親ウィンドウは付けない。
+        std::wstring message = L"前回のレイアウトを保存できませんでした。";
+        if (!m_profiles.LastError().empty()) {
+            message += L"\n\n" + m_profiles.LastError();
+        }
+        MessageBoxW(nullptr, message.c_str(), L"MultiCapView (MCV)", MB_OK | MB_ICONWARNING);
     }
 }
 
