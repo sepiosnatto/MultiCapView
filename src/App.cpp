@@ -1609,8 +1609,15 @@ void App::Render() {
             // クロップ後の実効アスペクト比で枠内に収める（引き伸ばさない）。
             const float aspect = EffectiveAspect(item);
             const RectF fitted = FitInside(box, aspect);
-            const RectF cropRect =
+            RectF cropRect =
                 MakeRect(item.cropLeft, item.cropTop, item.cropRight, item.cropBottom);
+            if (item.capture && item.capture->FlipVertical()) {
+                // テクスチャの中身が上下逆（キャプチャデバイスのボトムアップ）。
+                // クロップ範囲を反転した V で渡し、シェーダー側の補間で戻す。
+                // 表示上端が画像の cropTop に対応するので V は 1-cropTop から始まる。
+                cropRect = MakeRect(
+                    item.cropLeft, 1.0f - item.cropTop, item.cropRight, 1.0f - item.cropBottom);
+            }
             // 字幕（アルファ付き）は下のソースに透かして重ねる。
             if (item.capture && item.capture->HasAlpha()) {
                 m_renderer.DrawTextureAlpha(texture, fitted, cropRect);

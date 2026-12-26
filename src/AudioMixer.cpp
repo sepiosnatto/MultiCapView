@@ -28,6 +28,7 @@
 #include <audioclientactivationparams.h>
 #include <avrt.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdarg>
@@ -134,7 +135,23 @@ public:
     // リングの中身に gain（ソースごとの音量 0.0 - 1.0）を掛けて destination に加算する
     // （足りないぶんは 0 のまま）。gain はミックススレッドが毎回読むので、呼び出し側で
     // 音量を変えても次のバッファからすぐ反映される。
-    void MixInto(float* destination, size_t frames, size_t channels, float gain = 1.0f) {
+    //
+    // sampleRate を渡すとドリフト補償が効く。キャプチャ側と出力側のクロックがわずかに
+    // ずれると、リングの滞留は少しずつ増え（相手が速い）か減る（相手が遅い）。
+    // 増える側を放置すると遅延が育ち続け、容量（2 秒）に張り付いたところで
+    // Push が古い分をまとめて捨てる＝大きな音飛びになる。そこで滞留が
+    // 60ms を超えたら、出力より少し多めに消費して線形補間で詰める
+    // （余分な消費は最大でも出力の 1/128 ≒ 0.8% で、音程の変化は聞き取れない程度。
+    // 超過分に比例させるので、1000ppm のずれなら滞留は 60ms + 約 5ms で釣り合う）。
+    // 400ms を超える滞留（停止明けのバースト等）は古い音なので、100ms まで一気に捨てる。
+    // 減る側（相手が遅い）は、足りない分が無音になる従来どおり（引き伸ばしはしない。
+    // 塊で届く通常の揺れと区別できないため）。
+    void MixInto(
+        float* destination,
+        size_t frames,
+        size_t channels,
+        float gain = 1.0f,
+        DWORD sampleRate = 0) {
         if (!destination || frames == 0 || channels == 0) {
             return;
         }
@@ -143,21 +160,64 @@ public:
             return;
         }
         const size_t capacity = m_data.size();
-        const size_t wanted = frames * channels;
-        size_t take = (std::min)(m_count, wanted);
-        take -= take % channels;
-        if (take == 0) {
+        size_t occupiedFrames = m_count / channels;
+        size_t takeFrames = (std::min)(occupiedFrames, frames);
+        if (takeFrames == 0) {
             return;
         }
-        const size_t first = (std::min)(take, capacity - m_read);
-        for (size_t i = 0; i < first; ++i) {
-            destination[i] += m_data[m_read + i] * gain;
+
+        size_t extraFrames = 0;
+        if (sampleRate > 0 && takeFrames == frames) {
+            const size_t softLimit = static_cast<size_t>(sampleRate) * 60 / 1000;
+            const size_t hardLimit = static_cast<size_t>(sampleRate) * 400 / 1000;
+            const size_t resumeLimit = static_cast<size_t>(sampleRate) * 100 / 1000;
+            if (occupiedFrames > hardLimit && occupiedFrames > resumeLimit) {
+                const size_t dropFrames = occupiedFrames - resumeLimit;
+                m_read = (m_read + dropFrames * channels) % capacity;
+                m_count -= dropFrames * channels;
+                occupiedFrames = resumeLimit;
+            }
+            if (occupiedFrames > softLimit) {
+                const size_t excess = occupiedFrames - softLimit;
+                extraFrames = (std::min)(
+                    { excess,
+                      (std::max)(static_cast<size_t>(1), excess / 512),
+                      (std::max)(static_cast<size_t>(1), frames / 128),
+                      occupiedFrames - frames });
+            }
         }
-        for (size_t i = first; i < take; ++i) {
-            destination[i] += m_data[i - first] * gain;
+
+        const size_t sourceFrames = takeFrames + extraFrames;
+        if (extraFrames == 0) {
+            const size_t take = takeFrames * channels;
+            const size_t first = (std::min)(take, capacity - m_read);
+            for (size_t i = 0; i < first; ++i) {
+                destination[i] += m_data[m_read + i] * gain;
+            }
+            for (size_t i = first; i < take; ++i) {
+                destination[i] += m_data[i - first] * gain;
+            }
+        } else {
+            // sourceFrames 分を frames 分へ線形補間で詰める（ドリフト補償）。
+            const auto at = [this, capacity](size_t index) -> float {
+                return m_data[(m_read + index) % capacity];
+            };
+            const double step =
+                static_cast<double>(sourceFrames) / static_cast<double>(frames);
+            for (size_t i = 0; i < frames; ++i) {
+                const double position = static_cast<double>(i) * step;
+                const size_t base = static_cast<size_t>(position);
+                const float fraction = static_cast<float>(position - static_cast<double>(base));
+                const size_t next = (std::min)(base + 1, sourceFrames - 1);
+                for (size_t ch = 0; ch < channels; ++ch) {
+                    const float a = at(base * channels + ch);
+                    const float b = at(next * channels + ch);
+                    destination[i * channels + ch] += (a + (b - a) * fraction) * gain;
+                }
+            }
         }
-        m_read = (m_read + take) % capacity;
-        m_count -= take;
+        m_read = (m_read + sourceFrames * channels) % capacity;
+        m_count -= sourceFrames * channels;
     }
 
     void Clear() {
@@ -2391,6 +2451,11 @@ struct AudioMixer::Impl {
     winrt::com_ptr<IAudioClient> m_renderAudioClient;
     winrt::com_ptr<IAudioRenderClient> m_render;
     UINT32 m_bufferFrames = 0;
+    // 出力バッファに溜めておく目標フレーム数（約 20ms）。満杯まで埋めると
+    // バッファ全長ぶんの遅延を自ら作るので、ここまでしか書かない。
+    UINT32 m_targetFrames = 0;
+    // WASAPI イベント駆動用のハンドル（使えないデバイスでは nullptr でポーリングに落ちる）。
+    HANDLE m_renderEvent = nullptr;
 
     bool Start();
     void Stop();
@@ -2525,6 +2590,11 @@ void AudioMixer::Impl::ReleaseRender() {
     m_render = nullptr;
     m_renderAudioClient = nullptr;
     m_bufferFrames = 0;
+    m_targetFrames = 0;
+    if (m_renderEvent) {
+        CloseHandle(m_renderEvent);
+        m_renderEvent = nullptr;
+    }
 }
 
 WAVEFORMATEX AudioMixer::Impl::CaptureFormat() const {
@@ -2680,92 +2750,147 @@ HRESULT AudioMixer::Impl::InitializeRender() {
         return hr;
     }
 
-    winrt::com_ptr<IAudioClient> client;
-    hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, client.put_void());
-    if (FAILED(hr)) {
-        return hr;
-    }
+    // まず WASAPI イベント駆動（AUDCLNT_STREAMFLAGS_EVENTCALLBACK）で開き、
+    // 使えないデバイスでは従来のポーリングで開き直す。イベント駆動だと
+    // エンジン周期（共有モードで約 10ms）ごとに起こされるので、
+    // Sleep ポーリングの起床遅れぶんを出力キューに上乗せしなくて済む。
+    HRESULT lastResult = E_FAIL;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const bool useEvent = (attempt == 0);
 
-    WAVEFORMATEX* mixFormat = nullptr;
-    hr = client->GetMixFormat(&mixFormat);
-    if (FAILED(hr) || !mixFormat) {
-        if (mixFormat) {
-            CoTaskMemFree(mixFormat);
+        winrt::com_ptr<IAudioClient> client;
+        hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, client.put_void());
+        if (FAILED(hr)) {
+            return hr;
         }
-        return FAILED(hr) ? hr : E_FAIL;
-    }
 
-    const WORD channels = mixFormat->nChannels;
-    const DWORD sampleRate = mixFormat->nSamplesPerSec;
-    const WORD bits = mixFormat->wBitsPerSample;
-    const WORD tag = mixFormat->wFormatTag;
-
-    // 共有モードのミックスフォーマットは普通 float32。稀に 16bit PCM のデバイスもあるので、
-    // どちらかに限って受け付け、書き込むときの型を切り替える。
-    bool isFloat = (tag == WAVE_FORMAT_IEEE_FLOAT);
-    if (tag == WAVE_FORMAT_EXTENSIBLE) {
-        // WAVEFORMATEXTENSIBLE は WAVEFORMATEX の 22 バイト後ろに SubFormat がある
-        constexpr WORD kExtendedExtraBytes = 22;
-        if (mixFormat->cbSize >= kExtendedExtraBytes) {
-            const auto* extended = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(mixFormat);
-            isFloat = IsEqualGUID(extended->SubFormat, kSubtypeIeeeFloat) != 0;
-            if (!isFloat && !IsEqualGUID(extended->SubFormat, kSubtypePcm)) {
-                isFloat = (bits == 32); // 未知の SubFormat はビット数で推定
+        WAVEFORMATEX* mixFormat = nullptr;
+        hr = client->GetMixFormat(&mixFormat);
+        if (FAILED(hr) || !mixFormat) {
+            if (mixFormat) {
+                CoTaskMemFree(mixFormat);
             }
-        } else {
-            isFloat = (bits == 32); // SubFormat が読めないときはビット数で推定
+            return FAILED(hr) ? hr : E_FAIL;
         }
-    }
 
-    if (channels == 0 || sampleRate == 0 || (!isFloat && bits != 16) ||
-        (isFloat && bits != 32)) {
+        const WORD channels = mixFormat->nChannels;
+        const DWORD sampleRate = mixFormat->nSamplesPerSec;
+        const WORD bits = mixFormat->wBitsPerSample;
+        const WORD tag = mixFormat->wFormatTag;
+
+        // 共有モードのミックスフォーマットは普通 float32。稀に 16bit PCM のデバイスもあるので、
+        // どちらかに限って受け付け、書き込むときの型を切り替える。
+        bool isFloat = (tag == WAVE_FORMAT_IEEE_FLOAT);
+        if (tag == WAVE_FORMAT_EXTENSIBLE) {
+            // WAVEFORMATEXTENSIBLE は WAVEFORMATEX の 22 バイト後ろに SubFormat がある
+            constexpr WORD kExtendedExtraBytes = 22;
+            if (mixFormat->cbSize >= kExtendedExtraBytes) {
+                const auto* extended = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(mixFormat);
+                isFloat = IsEqualGUID(extended->SubFormat, kSubtypeIeeeFloat) != 0;
+                if (!isFloat && !IsEqualGUID(extended->SubFormat, kSubtypePcm)) {
+                    isFloat = (bits == 32); // 未知の SubFormat はビット数で推定
+                }
+            } else {
+                isFloat = (bits == 32); // SubFormat が読めないときはビット数で推定
+            }
+        }
+
+        if (channels == 0 || sampleRate == 0 || (!isFloat && bits != 16) ||
+            (isFloat && bits != 32)) {
+            CoTaskMemFree(mixFormat);
+            return AUDCLNT_E_UNSUPPORTED_FORMAT;
+        }
+
+        // 共有モードなので、出力デバイスのミックスフォーマットをそのまま使う。
+        // 途中まで進んで失敗しても中途半端な状態を残さないよう、成功するまでローカルで持つ
+        // （再初期化の再試行で、前回の残りへ上書きしないため）。
+        const DWORD streamFlags = useEvent ? AUDCLNT_STREAMFLAGS_EVENTCALLBACK : 0;
+        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, streamFlags, 0, 0, mixFormat, nullptr);
         CoTaskMemFree(mixFormat);
-        return AUDCLNT_E_UNSUPPORTED_FORMAT;
-    }
+        if (FAILED(hr)) {
+            lastResult = hr;
+            if (useEvent) {
+                AudioLog(
+                    L"音声出力のイベント駆動初期化に失敗（%s）。ポーリングで開き直します",
+                    FormatHresult(hr).c_str());
+                continue;
+            }
+            return hr;
+        }
 
-    // 共有モードなので、出力デバイスのミックスフォーマットをそのまま使う。
-    // 途中まで進んで失敗しても中途半端な状態を残さないよう、成功するまでローカルで持つ
-    // （再初期化の再試行で、前回の残りへ上書きしないため）。
-    hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 0, 0, mixFormat, nullptr);
-    CoTaskMemFree(mixFormat);
-    if (FAILED(hr)) {
-        return hr;
-    }
+        UINT32 bufferFrames = 0;
+        hr = client->GetBufferSize(&bufferFrames);
+        if (FAILED(hr) || bufferFrames == 0) {
+            return FAILED(hr) ? hr : E_FAIL;
+        }
 
-    UINT32 bufferFrames = 0;
-    hr = client->GetBufferSize(&bufferFrames);
-    if (FAILED(hr) || bufferFrames == 0) {
-        return FAILED(hr) ? hr : E_FAIL;
-    }
+        winrt::com_ptr<IAudioRenderClient> render;
+        hr = client->GetService(__uuidof(IAudioRenderClient), render.put_void());
+        if (FAILED(hr) || !render) {
+            return FAILED(hr) ? hr : E_NOINTERFACE;
+        }
 
-    winrt::com_ptr<IAudioRenderClient> render;
-    hr = client->GetService(__uuidof(IAudioRenderClient), render.put_void());
-    if (FAILED(hr) || !render) {
-        return FAILED(hr) ? hr : E_NOINTERFACE;
-    }
+        HANDLE renderEvent = nullptr;
+        if (useEvent) {
+            renderEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (!renderEvent) {
+                lastResult = HRESULT_FROM_WIN32(GetLastError());
+                continue;
+            }
+            hr = client->SetEventHandle(renderEvent);
+            if (FAILED(hr)) {
+                CloseHandle(renderEvent);
+                lastResult = hr;
+                AudioLog(
+                    L"音声出力のイベント登録に失敗（%s）。ポーリングで開き直します",
+                    FormatHresult(hr).c_str());
+                continue;
+            }
+        }
 
-    hr = client->Start();
-    if (FAILED(hr)) {
-        return hr;
-    }
+        hr = client->Start();
+        if (FAILED(hr)) {
+            if (renderEvent) {
+                CloseHandle(renderEvent);
+            }
+            lastResult = hr;
+            if (useEvent) {
+                continue;
+            }
+            return hr;
+        }
 
-    m_renderAudioClient = client;
-    m_render = render;
-    m_bufferFrames = bufferFrames;
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_channels = channels;
-        m_sampleRate = sampleRate;
-        m_isFloat = isFloat;
-    }
+        // 出力キューに溜める目標は約 20ms。エンジン周期（約 10ms）の 2 倍あるので、
+        // 1 周期ぶん起床が遅れてもアンダーランにはならず、それ以上溜める理由もない
+        // （満杯まで埋めるとバッファ全長ぶんの遅延になる）。バッファ自体が
+        // 20ms より小さいデバイスでは、バッファ全長を目標にする。
+        const UINT32 targetFrames = (std::min)(
+            bufferFrames,
+            static_cast<UINT32>((static_cast<uint64_t>(sampleRate) * 20 + 999) / 1000));
 
-    AudioLog(
-        L"音声出力を開始: %u ch / %lu Hz / %s / buffer=%lu frames",
-        static_cast<unsigned>(channels),
-        static_cast<unsigned long>(sampleRate),
-        isFloat ? L"float32" : L"int16",
-        static_cast<unsigned long>(m_bufferFrames));
-    return S_OK;
+        m_renderAudioClient = client;
+        m_render = render;
+        m_bufferFrames = bufferFrames;
+        m_targetFrames = targetFrames;
+        m_renderEvent = renderEvent;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_channels = channels;
+            m_sampleRate = sampleRate;
+            m_isFloat = isFloat;
+        }
+
+        AudioLog(
+            L"音声出力を開始: %u ch / %lu Hz / %s / buffer=%lu frames / target=%lu frames / %s",
+            static_cast<unsigned>(channels),
+            static_cast<unsigned long>(sampleRate),
+            isFloat ? L"float32" : L"int16",
+            static_cast<unsigned long>(m_bufferFrames),
+            static_cast<unsigned long>(m_targetFrames),
+            m_renderEvent ? L"event" : L"polling");
+        return S_OK;
+    }
+    return lastResult;
 }
 
 HRESULT AudioMixer::Impl::MixLoop() {
@@ -2785,17 +2910,27 @@ HRESULT AudioMixer::Impl::MixLoop() {
             return paddingResult;
         }
 
-        UINT32 available = (m_bufferFrames > padding) ? (m_bufferFrames - padding) : 0;
+        // 満杯まで埋めず、目標（約 20ms）までだけ書く。溜めた分がそのまま
+        // 出力遅延になるため。目標に達していたら、エンジンが消費するまで待つ
+        // （イベント駆動なら周期ごとに起こされ、ポーリングなら 2ms ごとに見る）。
+        const UINT32 target = (m_targetFrames > 0) ? m_targetFrames : m_bufferFrames;
+        UINT32 available = (target > padding) ? (target - padding) : 0;
         if (available == 0) {
             const auto now = std::chrono::steady_clock::now();
             if (!bufferFull) {
                 bufferFull = true;
                 fullSince = now;
             } else if (now - fullSince > std::chrono::seconds(3)) {
+                // 目標ぶん溜まったまま 3 秒減らない＝デバイスが消費していない。
                 AudioLog(L"音声出力バッファが 3 秒以上空きません。デバイスを開き直します");
                 return AUDCLNT_E_DEVICE_INVALIDATED;
             }
-            Sleep(2);
+            if (m_renderEvent) {
+                // 停止要求にも応えられるよう、タイムアウト付きで待つ。
+                WaitForSingleObject(m_renderEvent, 50);
+            } else {
+                Sleep(2);
+            }
             continue;
         }
         bufferFull = false;
@@ -2829,14 +2964,14 @@ HRESULT AudioMixer::Impl::MixLoop() {
             for (auto& entry : m_captures) {
                 if (entry.second) {
                     entry.second->Ring().MixInto(
-                        mix.data(), static_cast<size_t>(available), channels, entry.second->Volume());
+                        mix.data(), static_cast<size_t>(available), channels, entry.second->Volume(), m_sampleRate);
                 }
             }
             // 録音デバイス（キャプチャボードの音声など）も同じミックスに加算する。
             for (auto& entry : m_inputCaptures) {
                 if (entry.second) {
                     entry.second->Ring().MixInto(
-                        mix.data(), static_cast<size_t>(available), channels, entry.second->Volume());
+                        mix.data(), static_cast<size_t>(available), channels, entry.second->Volume(), m_sampleRate);
                 }
             }
             // 映像と同じグラフの録音デバイス（AudioGraphTap → PushExternalAudio）
@@ -2846,7 +2981,8 @@ HRESULT AudioMixer::Impl::MixLoop() {
                         mix.data(),
                         static_cast<size_t>(available),
                         channels,
-                        entry.second->volume.load());
+                        entry.second->volume.load(),
+                        m_sampleRate);
                 }
             }
         }

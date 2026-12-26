@@ -770,7 +770,9 @@ void Renderer::DrawTextureInternal(
     if (dest.Width() <= 0.0f || dest.Height() <= 0.0f) {
         return;
     }
-    if (uv.Width() <= 0.0f || uv.Height() <= 0.0f) {
+    // UV の高さが負なのは上下反転（ボトムアップのテクスチャ）の指定なので通す。
+    // シェーダー側の ClampUvToCrop は min/max で範囲を正規化している。
+    if (uv.Width() <= 0.0f || uv.Height() == 0.0f) {
         return;
     }
     // アルファ付きの描画は専用のピクセルシェーダーとブレンドが要る。

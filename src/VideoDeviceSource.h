@@ -18,7 +18,8 @@
 //     （MJPEG はソフトウェアデコードのぶん遅れるので、同条件なら非圧縮を優先）
 //   - フレームの受け渡しは「書き込みバッファ ↔ 最新バッファ」のポインタ入れ替えだけにして、
 //     コピーは SampleGrabber のバッファ → 書き込みバッファの 1 回で済ませる
-//   - DirectShow の RGB32 は biHeight が正のとき下から上に並ぶので、行を逆順に詰め直す
+//   - DirectShow の RGB32 は biHeight が正のとき下から上に並ぶ。行を逆順に詰め直す
+//     コピーはせず、そのままテクスチャへ入れて描画時の UV 反転で戻す（FlipVertical）
 #pragma once
 
 #include "DirectShowCommon.h"
@@ -93,6 +94,10 @@ public:
 
     float ContentAspect() const override;
 
+    // テクスチャへ入れたフレームがボトムアップ（上下逆）か。
+    // 描画スレッドが AcquireLatest の直後に読むので、アップロード済みフレームの向きを返す。
+    bool FlipVertical() const noexcept override { return m_textureBottomUp; }
+
     ID3D11ShaderResourceView* AcquireLatest(ID3D11DeviceContext* context, ID3D11Device* device) override;
 
 private:
@@ -108,6 +113,7 @@ private:
         int width = 0;
         int height = 0;
         uint64_t serial = 0; // 新しいフレームほど大きい（0 は「まだ何も入っていない」）
+        bool bottomUp = false; // pixels が下から上に並んでいるか（描画時の UV 反転用）
     };
 
     // ワーカースレッド（COM を MTA で初期化し、グラフの構築 → 実行 → 後始末までを担う）。
@@ -172,7 +178,7 @@ private:
 
     // 入力フレームの並び（ワーカースレッドがグラフ構築時に決める。実行中は変わらない）
     int m_stride = 0;
-    bool m_bottomUp = false;
+    std::atomic<bool> m_bottomUp{ false };
 
     mutable std::mutex m_mutex;
     // ダブルバッファ（ポインタスワップ方式）。
@@ -194,6 +200,8 @@ private:
     winrt::com_ptr<ID3D11ShaderResourceView> m_srv;
     int m_texWidth = 0;
     int m_texHeight = 0;
+    // テクスチャに入っているフレームの向き（描画スレッド専用。FlipVertical が返す）。
+    bool m_textureBottomUp = false;
 
     std::atomic<bool> m_stopped{ false };
     std::atomic<bool> m_closed{ false };

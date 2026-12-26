@@ -4,7 +4,7 @@
 //   UI スレッド        … デバイス列挙 / Start（グラフの準備完了まで待つ）/ 描画
 //   ワーカースレッド    … COM(MTA) を初期化し、グラフの構築 → Run → 後始末
 //   DirectShow のスレッド … SampleGrabber の BufferCB でフレームを受け取り、最新 1 枚を保持
-//   描画スレッド        … AcquireLatest で新しいフレームだけを D3D11 テクスチャへ UpdateSubresource
+//   描画スレッド        … AcquireLatest で新しいフレームだけを D3D11 の DYNAMIC テクスチャへ Map して書き込む
 //
 // AmarecTV や qBlank と同じ「キャプチャ → SampleGrabber(RGB32) → NullRenderer」の
 // パイプラインで、リファレンスクロックを外してタイムスタンプ待ちを無くしている。
@@ -975,7 +975,7 @@ void VideoDeviceSource::OnVideoBuffer(BYTE const* buffer, long length) {
         width = m_frameWidth;
         height = m_frameHeight;
         stride = m_stride;
-        bottomUp = m_bottomUp;
+        bottomUp = m_bottomUp.load();
     }
     if (width <= 0 || height <= 0) {
         return;
@@ -1022,11 +1022,10 @@ void VideoDeviceSource::OnVideoBuffer(BYTE const* buffer, long length) {
     uint8_t* destination = m_writeBuffer->pixels.data();
 
     // DirectShow の RGB32 は biHeight が正のとき下から上に並ぶ（ボトムアップ）。
-    if (bottomUp) {
-        for (int y = 0; y < height; ++y) {
-            const BYTE* sourceRow = buffer + pitch * static_cast<size_t>(height - 1 - y);
-            std::memcpy(destination + rowBytes * static_cast<size_t>(y), sourceRow, rowBytes);
-        }
+    // 行を逆順に詰め直すと行ごとの memcpy になって遅いので、並びはそのまま写し、
+    // 向きは FrameBuffer に持たせて描画時の UV 反転で戻す（FlipVertical）。
+    if (pitch == rowBytes) {
+        std::memcpy(destination, buffer, needed);
     } else {
         for (int y = 0; y < height; ++y) {
             const BYTE* sourceRow = buffer + pitch * static_cast<size_t>(y);
@@ -1040,6 +1039,7 @@ void VideoDeviceSource::OnVideoBuffer(BYTE const* buffer, long length) {
         m_writeBuffer->width = width;
         m_writeBuffer->height = height;
         m_writeBuffer->serial = ++m_frameSerial;
+        m_writeBuffer->bottomUp = bottomUp;
         std::swap(m_writeBuffer, m_readyBuffer);
     }
     m_framesRead.fetch_add(1);
@@ -1067,7 +1067,7 @@ ID3D11ShaderResourceView* VideoDeviceSource::AcquireLatest(
         bool hasNewFrame = false;
         {
             // mutex を持つのは「フレームのポインタを入れ替える」あいだだけにし、
-            // 重い転送（UpdateSubresource）はロックの外で行う。
+            // 重い転送（Map しての書き込み）はロックの外で行う。
             std::lock_guard<std::mutex> lock(m_mutex);
             width = m_frameWidth;
             height = m_frameHeight;
@@ -1109,9 +1109,11 @@ ID3D11ShaderResourceView* VideoDeviceSource::AcquireLatest(
                 desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
                 desc.SampleDesc.Count = 1;
                 desc.SampleDesc.Quality = 0;
-                desc.Usage = D3D11_USAGE_DEFAULT;
+                // DYNAMIC + Map(WRITE_DISCARD) で直接書き込む。DEFAULT +
+                // UpdateSubresource だとドライバ側のステージングコピーがもう 1 回入る。
+                desc.Usage = D3D11_USAGE_DYNAMIC;
                 desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-                desc.CPUAccessFlags = 0;
+                desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
                 desc.MiscFlags = 0;
 
                 if (FAILED(device->CreateTexture2D(&desc, nullptr, m_texture.put()))) {
@@ -1136,14 +1138,30 @@ ID3D11ShaderResourceView* VideoDeviceSource::AcquireLatest(
 
             // 新しいフレームが来たときだけ転送する（同じフレームなら前回のテクスチャを使い回す）。
             if (m_texture) {
-                context->UpdateSubresource(
-                    m_texture.get(),
-                    0,
-                    nullptr,
-                    frame->pixels.data(),
-                    static_cast<UINT>(width) * 4u,
-                    0);
-                m_uploadedSerial = frame->serial;
+                D3D11_MAPPED_SUBRESOURCE mapped{};
+                const HRESULT mapResult = context->Map(
+                    m_texture.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+                if (SUCCEEDED(mapResult) && mapped.pData) {
+                    const size_t rowBytes = static_cast<size_t>(width) * 4u;
+                    auto* destination = static_cast<uint8_t*>(mapped.pData);
+                    if (mapped.RowPitch == rowBytes) {
+                        std::memcpy(destination, frame->pixels.data(), rowBytes * static_cast<size_t>(height));
+                    } else {
+                        for (int y = 0; y < height; ++y) {
+                            std::memcpy(
+                                destination + static_cast<size_t>(mapped.RowPitch) * static_cast<size_t>(y),
+                                frame->pixels.data() + rowBytes * static_cast<size_t>(y),
+                                rowBytes);
+                        }
+                    }
+                    context->Unmap(m_texture.get(), 0);
+                    m_uploadedSerial = frame->serial;
+                    m_textureBottomUp = frame->bottomUp;
+                } else {
+                    // 転送できなかったフレームは捨てる（次フレームで追いつく）。
+                    // 向きは前回アップロード分のままにする。
+                    DebugLog(L"テクスチャの Map に失敗しました");
+                }
             }
 
             // 転送し終わったバッファは空きに戻す（次フレームの書き込みで使い回す）。

@@ -41,6 +41,11 @@ public:
     // 映像のアスペクト比（幅 / 高さ）。最初のフレームまでは推定値。
     virtual float ContentAspect() const = 0;
 
+    // テクスチャの中身が上下逆（ボトムアップ）か。true のソース（DirectShow の
+    // RGB32 が下から上に並ぶキャプチャデバイス）は、App が UV の V を反転して描く。
+    // CPU 側で行を逆順に詰め直すコピーを避けるための仕組み。
+    virtual bool FlipVertical() const noexcept { return false; }
+
     // テクスチャがアルファ付き（プリマルチプライド）か。
     // true のソース（字幕）は、Renderer が ONE / INV_SRC_ALPHA のブレンドで重ねる。
     virtual bool HasAlpha() const noexcept { return false; }
