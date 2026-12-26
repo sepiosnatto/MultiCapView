@@ -78,7 +78,10 @@ public:
     int RestoreAll(std::wstring& report);
 
     bool IsRedirected(DWORD processId) const;
-    int ActiveCount() const noexcept { return static_cast<int>(m_active.size()); }
+    int ActiveCount() const;
+    // 戻せなかった記録を残せる上限（マルチプロセスのアプリは子プロセスの分も数える）。
+    static constexpr int kPendingRecordLimit = 64;
+    int PendingRecordLimit() const noexcept { return kPendingRecordLimit; }
     // 前回の終了時に戻せずに残っている記録の件数（メニューの表示用）。
     int PendingRecordCount() const noexcept { return static_cast<int>(m_pending.size()); }
 
@@ -89,10 +92,16 @@ private:
         std::wstring multimedia; // ERole::eMultimedia
     };
 
-    // いま逃がしているアプリ
+    // 逃がしたプロセス 1 つ分（Chrome などは音を出す子プロセスも含める）
+    struct ProcessRedirect {
+        DWORD processId = 0;
+        Endpoints original;
+    };
+
+    // いま逃がしているアプリ（対象ウィンドウのプロセス＋同じ exe の子孫プロセス）
     struct ActiveRedirect {
         std::wstring exePath; // クラッシュしたときの手がかり（空なら記録しない）
-        Endpoints original;
+        std::vector<ProcessRedirect> processes;
         int refCount = 1;
     };
 
@@ -113,16 +122,28 @@ private:
 
     bool ApplyEndpoints(void* factory, DWORD processId, Endpoints const& values, std::wstring& error);
     bool ReadEndpoints(void* factory, DWORD processId, Endpoints& values, std::wstring& error);
+    // グループ内の全プロセスへ退避先を適用し、読み戻して確認する。
+    // 失敗したプロセスは failed に入れる（1 つでも成功すれば true）。
+    bool ApplyGroupTarget(void* factory, ActiveRedirect const& group,
+                          std::vector<ProcessRedirect>& failed);
+    // グループ内の全プロセスを元の出力先へ戻す（終了済みプロセスは戻せた扱い）。
+    bool RestoreGroup(void* factory, ActiveRedirect const& group,
+                      std::vector<ProcessRedirect>& failed);
+    // すでに逃がしているグループへ、後から増えた子孫プロセスを取り込む。
+    void AddNewProcesses(void* factory, ActiveRedirect& group, DWORD rootProcessId);
 
     bool Save() const;
     void RemovePending(std::wstring const& exePath);
-    PendingRecord const* FindPending(std::wstring const& exePath) const;
+    std::vector<PendingRecord> PendingFor(std::wstring const& exePath) const;
+    // その exe の記録を、渡した分だけに置き換える（戻せなかった分だけ残すときに使う）。
+    void ReplacePending(std::wstring const& exePath, std::vector<PendingRecord> records);
 
     std::wstring m_settingsPath;
     std::wstring m_targetId;
     std::wstring m_targetName;
 
-    std::map<DWORD, ActiveRedirect> m_active;
+    // 退避を頼んだプロセス ID → グループ。同じ exe の別ウィンドウは同じグループを共有する。
+    std::map<DWORD, std::shared_ptr<ActiveRedirect>> m_active;
     std::vector<PendingRecord> m_pending;
 
     bool m_factoryChecked = false;

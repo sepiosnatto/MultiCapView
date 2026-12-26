@@ -17,7 +17,9 @@
 //
 // 安全のための約束事（ここを崩すと OS ごと巻き込むクラッシュになりうる）
 //   - 既知のビルド範囲（17134 以降）だけを使い、それ以外は何もしない
-//   - 取得できたオブジェクトのランタイムクラス名と IID の一覧を確かめてから使う
+//   - 既知の IID で取得でき、その IID へ QueryInterface できることを確かめてから使う
+//     （ランタイムクラス名と GetIids の一覧は診断ログ用。実機では想定と違う値が
+//      返ることがあり、それだけで止めると退避自体が使えなくなるため本判定にはしない）
 //   - 未公開関数の呼び出しは SEH（__try / __except）で包み、vtable がずれて
 //     別の関数へ飛んでもアクセス違反でアプリを落とさない
 //   - 失敗したら何も変えず、[MCV/audio] へログを出してプロセスループバックだけ続ける
@@ -45,6 +47,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cwchar>
+#include <map>
 
 namespace mcv {
 
@@ -53,7 +56,9 @@ namespace {
 constexpr wchar_t kSettingsFileName[] = L"mcv_settings.ini";
 constexpr wchar_t kSettingsSection[] = L"audio_route";
 constexpr wchar_t kPendingSection[] = L"audio_route_restore";
-constexpr int kMaxPendingRecords = 16;
+constexpr int kMaxPendingRecords = AudioRouteController::kPendingRecordLimit;
+// 退避対象にする子孫プロセスの上限（暴走防止）
+constexpr size_t kMaxRedirectProcesses = 64;
 
 // 非公開の WinRT クラス名
 constexpr wchar_t kActivatableClass[] = L"Windows.Media.Internal.AudioPolicyConfig";
@@ -206,17 +211,17 @@ std::wstring QueryProcessImagePath(DWORD processId) {
     return path;
 }
 
-// その exe が動いていれば、そのプロセス ID を 1 つ返す（前回戻せなかった記録を戻すときに使う）。
-DWORD FindProcessIdForImagePath(std::wstring const& exePath) {
+// その exe で動いているプロセス ID を全部返す（前回戻せなかった記録を戻すときに使う）。
+std::vector<DWORD> FindProcessIdsForImagePath(std::wstring const& exePath) {
+    std::vector<DWORD> found;
     if (exePath.empty()) {
-        return 0;
+        return found;
     }
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot == INVALID_HANDLE_VALUE) {
-        return 0;
+        return found;
     }
     const DWORD self = GetCurrentProcessId();
-    DWORD found = 0;
     PROCESSENTRY32W entry{};
     entry.dwSize = sizeof(entry);
     if (Process32FirstW(snapshot, &entry)) {
@@ -226,13 +231,90 @@ DWORD FindProcessIdForImagePath(std::wstring const& exePath) {
             }
             const std::wstring other = QueryProcessImagePath(entry.th32ProcessID);
             if (!other.empty() && EqualsNoCase(other, exePath)) {
-                found = entry.th32ProcessID;
-                break;
+                found.push_back(entry.th32ProcessID);
             }
         } while (Process32NextW(snapshot, &entry));
     }
     CloseHandle(snapshot);
     return found;
+}
+
+// 対象プロセスと、その子孫のうち同じ exe のもの（Chrome の Audio Service など、
+// 実際に音を出している子プロセス）を集める。対象が先頭。
+// exePath が取れていない場合は子孫を全部入れる（上限付き）。
+std::vector<DWORD> CollectRedirectProcessIds(DWORD rootProcessId, std::wstring const& exePath) {
+    std::vector<DWORD> result;
+    result.push_back(rootProcessId);
+
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        return result;
+    }
+    std::map<DWORD, DWORD> parentOf;
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    if (Process32FirstW(snapshot, &entry)) {
+        do {
+            parentOf[entry.th32ProcessID] = entry.th32ParentProcessID;
+        } while (Process32NextW(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+
+    const DWORD self = GetCurrentProcessId();
+    for (auto const& pair : parentOf) {
+        const DWORD processId = pair.first;
+        if (processId == 0 || processId == rootProcessId || processId == self) {
+            continue;
+        }
+        // 祖先をたどって対象に行き着くか（循環に備えて深さ制限付き）
+        DWORD current = processId;
+        bool descendant = false;
+        for (int depth = 0; depth < 32; ++depth) {
+            auto it = parentOf.find(current);
+            if (it == parentOf.end() || it->second == 0 || it->second == current) {
+                break;
+            }
+            if (it->second == rootProcessId) {
+                descendant = true;
+                break;
+            }
+            current = it->second;
+        }
+        if (!descendant) {
+            continue;
+        }
+        if (!exePath.empty()) {
+            const std::wstring other = QueryProcessImagePath(processId);
+            if (other.empty() || !EqualsNoCase(other, exePath)) {
+                continue;
+            }
+        }
+        result.push_back(processId);
+        if (result.size() >= kMaxRedirectProcesses) {
+            break;
+        }
+    }
+    return result;
+}
+
+bool IsProcessAlive(DWORD processId) {
+    HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
+    if (!process) {
+        // アクセス拒否なら生きているとみなす。存在しない場合だけ終了済み扱い。
+        return GetLastError() != ERROR_INVALID_PARAMETER;
+    }
+    const DWORD wait = WaitForSingleObject(process, 0);
+    CloseHandle(process);
+    return wait != WAIT_OBJECT_0;
+}
+
+std::wstring GuidText(GUID const& guid) {
+    wchar_t buffer[64]{};
+    swprintf_s(buffer, L"{%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+        static_cast<unsigned long>(guid.Data1), guid.Data2, guid.Data3,
+        guid.Data4[0], guid.Data4[1], guid.Data4[2], guid.Data4[3],
+        guid.Data4[4], guid.Data4[5], guid.Data4[6], guid.Data4[7]);
+    return buffer;
 }
 
 std::wstring DeviceFriendlyName(IMMDevice* device) {
@@ -324,15 +406,32 @@ HRESULT SafeGetRuntimeClassName(::IInspectable* inspectable, HSTRING* name) noex
     }
 }
 
-// 取得できたオブジェクトが本当に想定したクラス・インターフェースか確かめる。
-// （Windows の更新で IID が変わっていたら、違う vtable を叩かないように使うのをやめる）
-// 確かめられなかった場合も合格にはしない。クラス名と既知の IID の両方を確認できたときだけ使う。
-bool VerifyFactory(::IUnknown* unknown) {
+HRESULT SafeQueryInterface(::IUnknown* unknown, GUID const& iid, void** object) noexcept {
+    __try {
+        return unknown->QueryInterface(iid, object);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return E_UNEXPECTED;
+    }
+}
+
+// 取得できたオブジェクトが本当に想定したインターフェースか確かめる。
+//
+// 本判定は「既知の IID（21H2 / Downlevel のどちらか）で RoGetActivationFactory が成功し、
+// その IID へ QueryInterface できること」。クラス名は RoGetActivationFactory に渡した
+// 固定文字列で、IID は COM の契約そのものなので、ここが通れば vtable の並びは
+// その IID の定義どおりとみなせる。
+//
+// ランタイムクラス名と GetIids の一覧は診断ログにだけ使う。実機では想定と違う値
+// （空・別名・既知 IID を含まない一覧）が返ることがあり、昨夜まではそれを本判定に
+// していたため、退避自体が無効化されて二重音になっていた。値が想定と違う場合は
+// 警告ログを出して使い続ける（呼び出し自体は SEH で包んである）。
+bool VerifyFactory(::IUnknown* unknown, GUID const& requestedIid) {
     if (!unknown) {
         return false;
     }
     auto* inspectable = static_cast<::IInspectable*>(unknown);
 
+    // --- 診断情報（クラス名） ---
     HSTRING rawName = nullptr;
     const HRESULT nameResult = SafeGetRuntimeClassName(inspectable, &rawName);
     std::wstring className;
@@ -346,35 +445,78 @@ bool VerifyFactory(::IUnknown* unknown) {
     if (rawName) {
         WindowsDeleteString(rawName);
     }
-    if (FAILED(nameResult) || className.empty() ||
-        _wcsicmp(className.c_str(), kActivatableClass) != 0) {
-        RouteLog(
-            L"ランタイムクラス名を確認できませんでした（%s / %s）。出力先は切り替えません",
-            className.empty() ? L"(空)" : className.c_str(),
-            HresultText(nameResult).c_str());
-        return false;
-    }
+    const bool classNameMatches =
+        SUCCEEDED(nameResult) && !className.empty() &&
+        _wcsicmp(className.c_str(), kActivatableClass) == 0;
 
+    // --- 診断情報（GetIids の一覧） ---
     ULONG count = 0;
     IID* iids = nullptr;
     const HRESULT iidsResult = SafeGetIids(inspectable, &count, &iids);
-    bool known = false;
+    bool knownIidListed = false;
+    std::wstring iidListText;
     if (SUCCEEDED(iidsResult) && iids != nullptr) {
         for (ULONG i = 0; i < count; ++i) {
             if (IsEqualGUID(iids[i], kIidFor21H2) || IsEqualGUID(iids[i], kIidForDownlevel)) {
-                known = true;
-                break;
+                knownIidListed = true;
             }
+            if (i < 8) {
+                if (!iidListText.empty()) {
+                    iidListText += L" ";
+                }
+                iidListText += GuidText(iids[i]);
+            }
+        }
+        if (count > 8) {
+            iidListText += L" …";
         }
     }
     if (iids != nullptr) {
         CoTaskMemFree(iids);
     }
-    if (FAILED(iidsResult) || !known) {
-        RouteLog(
-            L"既知の IID を確認できませんでした（%s）。この Windows では出力先を切り替えません",
-            HresultText(iidsResult).c_str());
+
+    RouteLog(
+        L"AudioPolicyConfig の診断: クラス名=%s（%s）/ GetIids=%lu 件（%s）%s / 要求 IID=%s",
+        className.empty() ? L"(空)" : className.c_str(),
+        HresultText(nameResult).c_str(),
+        static_cast<unsigned long>(SUCCEEDED(iidsResult) ? count : 0),
+        HresultText(iidsResult).c_str(),
+        iidListText.empty() ? L"" : (L" [" + iidListText + L"]").c_str(),
+        GuidText(requestedIid).c_str());
+
+    // --- 本判定（既知 IID への QueryInterface） ---
+    if (!IsEqualGUID(requestedIid, kIidFor21H2) &&
+        !IsEqualGUID(requestedIid, kIidForDownlevel)) {
+        RouteLog(L"要求 IID が既知のものではないため、出力先は切り替えません");
         return false;
+    }
+    void* queried = nullptr;
+    const HRESULT qiResult = SafeQueryInterface(unknown, requestedIid, &queried);
+    if (queried) {
+        static_cast<::IUnknown*>(queried)->Release();
+    }
+    if (FAILED(qiResult) || !queried) {
+        RouteLog(
+            L"既知の IID へ QueryInterface できませんでした（%s）。出力先は切り替えません",
+            HresultText(qiResult).c_str());
+        return false;
+    }
+    void* inspectableQueried = nullptr;
+    const HRESULT inspectableResult =
+        SafeQueryInterface(unknown, __uuidof(IInspectable), &inspectableQueried);
+    if (inspectableQueried) {
+        static_cast<::IUnknown*>(inspectableQueried)->Release();
+    }
+    if (FAILED(inspectableResult) || !inspectableQueried) {
+        RouteLog(
+            L"IInspectable へ QueryInterface できませんでした（%s）。出力先は切り替えません",
+            HresultText(inspectableResult).c_str());
+        return false;
+    }
+
+    if (!classNameMatches || !knownIidListed) {
+        RouteLog(
+            L"診断情報は想定と違いますが、既知の IID で取得・確認できたため出力先の切り替えを使います");
     }
     return true;
 }
@@ -506,7 +648,7 @@ void* AudioRouteController::EnsureFactory() {
         return nullptr;
     }
 
-    if (!VerifyFactory(unknown.get())) {
+    if (!VerifyFactory(unknown.get(), iid)) {
         m_factoryReason = L"Windows の内部インターフェースが想定と違うため、出力先は切り替えません";
         return nullptr;
     }
@@ -642,6 +784,162 @@ bool AudioRouteController::ApplyEndpoints(
     return true;
 }
 
+bool AudioRouteController::ApplyGroupTarget(
+    void* factory, ActiveRedirect const& group, std::vector<ProcessRedirect>& failed) {
+    failed.clear();
+    Endpoints target;
+    target.console = m_targetId;
+    target.multimedia = m_targetId;
+
+    bool anyApplied = false;
+    for (ProcessRedirect const& process : group.processes) {
+        if (!IsProcessAlive(process.processId)) {
+            continue; // 終了済みは対象外（成功にも失敗にも数えない）
+        }
+        std::wstring error;
+        bool applied = ApplyEndpoints(factory, process.processId, target, error);
+        if (applied) {
+            // 読み戻して、本当に退避先になっているか確かめる（空振りの検知）。
+            Endpoints readBack;
+            std::wstring readError;
+            if (!ReadEndpoints(factory, process.processId, readBack, readError)) {
+                RouteLog(L"退避の読み戻し確認ができませんでした（pid=%lu）: %s",
+                    static_cast<unsigned long>(process.processId), readError.c_str());
+            } else if (readBack.console == target.console &&
+                       readBack.multimedia == target.multimedia) {
+                // 確認できた
+            } else if (readBack.console.empty() && readBack.multimedia.empty()) {
+                // 音声セッションがまだ無いプロセスでは指定が読めないことがある。
+                // Set 自体は成功しているので、未確認として通す。
+                RouteLog(L"退避を指定しましたが読み戻しでは未確認です（pid=%lu、セッション未作成の可能性）",
+                    static_cast<unsigned long>(process.processId));
+            } else {
+                RouteLog(
+                    L"退避したはずの出力先が読み戻しと合いません（pid=%lu）: console=%s / multimedia=%s",
+                    static_cast<unsigned long>(process.processId),
+                    readBack.console.empty() ? L"(既定)" : readBack.console.c_str(),
+                    readBack.multimedia.empty() ? L"(既定)" : readBack.multimedia.c_str());
+                applied = false;
+            }
+        }
+        if (applied) {
+            anyApplied = true;
+        } else {
+            // 中途半端に片方の役割だけ変わらないよう、そのプロセスだけ元へ戻す。
+            std::wstring ignored;
+            ApplyEndpoints(factory, process.processId, process.original, ignored);
+            failed.push_back(process);
+            RouteLog(L"出力先を退避できませんでした（pid=%lu）: %s",
+                static_cast<unsigned long>(process.processId),
+                error.empty() ? L"読み戻し確認で不一致" : error.c_str());
+        }
+    }
+    return anyApplied;
+}
+
+bool AudioRouteController::RestoreGroup(
+    void* factory, ActiveRedirect const& group, std::vector<ProcessRedirect>& failed) {
+    failed.clear();
+    bool anyRestored = false;
+    for (ProcessRedirect const& process : group.processes) {
+        if (!IsProcessAlive(process.processId)) {
+            anyRestored = true; // 終了済みは戻す相手がいないので戻せた扱い
+            continue;
+        }
+        std::wstring error;
+        if (ApplyEndpoints(factory, process.processId, process.original, error)) {
+            anyRestored = true;
+        } else {
+            failed.push_back(process);
+            RouteLog(L"出力先を元に戻せませんでした（pid=%lu）: %s",
+                static_cast<unsigned long>(process.processId), error.c_str());
+        }
+    }
+    return anyRestored && failed.empty();
+}
+
+void AudioRouteController::AddNewProcesses(
+    void* factory, ActiveRedirect& group, DWORD rootProcessId) {
+    if (!factory || !IsTargetEnabled()) {
+        return;
+    }
+    const std::vector<DWORD> current = CollectRedirectProcessIds(rootProcessId, group.exePath);
+    std::vector<ProcessRedirect> added;
+    for (DWORD processId : current) {
+        bool known = false;
+        for (ProcessRedirect const& process : group.processes) {
+            if (process.processId == processId) {
+                known = true;
+                break;
+            }
+        }
+        if (known) {
+            continue;
+        }
+        Endpoints original;
+        std::wstring error;
+        if (!ReadEndpoints(factory, processId, original, error)) {
+            RouteLog(L"後から増えたプロセスの元の出力先が分からないため退避しません（pid=%lu）: %s",
+                static_cast<unsigned long>(processId), error.c_str());
+            continue;
+        }
+        // すでに退避先を向いている場合は、前回の退避の残りとみなして既定を元の値にする
+        // （退避先そのものを「元の出力先」として覚えて戻らなくなるのを防ぐ）。
+        if (original.console == m_targetId && original.multimedia == m_targetId) {
+            original = Endpoints{};
+        }
+        added.push_back(ProcessRedirect{ processId, original });
+    }
+    if (added.empty()) {
+        return;
+    }
+
+    // 途中で落ちても次回に戻せるよう、先に控えを残す。
+    if (!group.exePath.empty()) {
+        std::vector<PendingRecord> records = PendingFor(group.exePath);
+        for (ProcessRedirect const& process : added) {
+            records.push_back(PendingRecord{ group.exePath, process.original });
+        }
+        ReplacePending(group.exePath, std::move(records));
+        Save();
+    }
+
+    ActiveRedirect trial;
+    trial.exePath = group.exePath;
+    trial.processes = added;
+    std::vector<ProcessRedirect> failed;
+    ApplyGroupTarget(factory, trial, failed);
+
+    std::vector<ProcessRedirect> succeeded;
+    for (ProcessRedirect const& process : added) {
+        bool isFailed = false;
+        for (ProcessRedirect const& failure : failed) {
+            if (failure.processId == process.processId) {
+                isFailed = true;
+                break;
+            }
+        }
+        if (!isFailed && IsProcessAlive(process.processId)) {
+            succeeded.push_back(process);
+            group.processes.push_back(process);
+        }
+    }
+    if (!group.exePath.empty() && !failed.empty()) {
+        // 失敗した分の控えは不要なので、成功した分だけに絞り直す。
+        std::vector<PendingRecord> records;
+        for (ProcessRedirect const& process : group.processes) {
+            records.push_back(PendingRecord{ group.exePath, process.original });
+        }
+        ReplacePending(group.exePath, std::move(records));
+        Save();
+    }
+    if (!succeeded.empty()) {
+        RouteLog(L"後から増えた %u プロセスも出力先を退避しました: %s",
+            static_cast<unsigned>(succeeded.size()),
+            group.exePath.empty() ? L"(不明)" : FileNameOf(group.exePath).c_str());
+    }
+}
+
 bool AudioRouteController::SetTarget(std::wstring deviceId, std::wstring friendlyName) {
     m_targetId = std::move(deviceId);
     m_targetName = std::move(friendlyName);
@@ -653,49 +951,55 @@ bool AudioRouteController::SetTarget(std::wstring deviceId, std::wstring friendl
     }
     const bool saved = Save();
 
-    // すでに音声を出している（逃がしている）アプリにも、すぐ反映する。
-    if (m_active.empty() && m_targetId.empty()) {
+    if (m_active.empty()) {
         return saved;
     }
-
     void* factory = EnsureFactory();
     if (!factory) {
         return saved;
     }
 
-    std::vector<DWORD> processIds;
-    processIds.reserve(m_active.size());
+    // 同じグループを共有する別ウィンドウ分を重複して処理しない。
+    std::vector<std::shared_ptr<ActiveRedirect>> groups;
     for (auto const& pair : m_active) {
-        processIds.push_back(pair.first);
+        bool seen = false;
+        for (auto const& group : groups) {
+            if (group == pair.second) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) {
+            groups.push_back(pair.second);
+        }
     }
 
-    for (DWORD processId : processIds) {
-        auto it = m_active.find(processId);
-        if (it == m_active.end()) {
+    for (auto const& group : groups) {
+        if (!m_targetId.empty()) {
+            // 退避先の変更を、すでに逃がしている全プロセスへすぐ反映する。
+            std::vector<ProcessRedirect> failed;
+            ApplyGroupTarget(factory, *group, failed);
             continue;
         }
-        Endpoints target;
-        if (!m_targetId.empty()) {
-            target.console = m_targetId;
-            target.multimedia = m_targetId;
-        } else {
-            target = it->second.original; // 無効にしたら元へ戻す
-        }
-        std::wstring error;
-        const bool applied = ApplyEndpoints(factory, processId, target, error);
-        if (!applied) {
-            RouteLog(L"出力先を切り替え直せませんでした（pid=%lu）: %s",
-                static_cast<unsigned long>(processId), error.c_str());
-        }
-        if (m_targetId.empty()) {
-            // 無効にした: 戻せたものだけ記録を消す（戻せなかったものは次の機会に戻す）。
-            if (!applied) {
-                continue;
+        // 無効にした: 元へ戻し、戻せたグループだけ記録を消す。
+        std::vector<ProcessRedirect> failed;
+        if (RestoreGroup(factory, *group, failed)) {
+            if (!group->exePath.empty()) {
+                RemovePending(group->exePath);
             }
-            if (!it->second.exePath.empty()) {
-                RemovePending(it->second.exePath);
+            for (auto it = m_active.begin(); it != m_active.end();) {
+                if (it->second == group) {
+                    it = m_active.erase(it);
+                } else {
+                    ++it;
+                }
             }
-            m_active.erase(it);
+        } else if (!group->exePath.empty()) {
+            std::vector<PendingRecord> records;
+            for (ProcessRedirect const& process : failed) {
+                records.push_back(PendingRecord{ group->exePath, process.original });
+            }
+            ReplacePending(group->exePath, std::move(records));
         }
     }
     if (m_targetId.empty()) {
@@ -713,12 +1017,6 @@ bool AudioRouteController::Redirect(DWORD processId, std::wstring& reason) {
         return false; // 退避先が「なし」なら何もしない
     }
 
-    auto existing = m_active.find(processId);
-    if (existing != m_active.end()) {
-        ++existing->second.refCount; // 同じアプリのウィンドウをもう 1 つ音声 ON にした
-        return true;
-    }
-
     void* factory = EnsureFactory();
     if (!factory) {
         reason = m_factoryReason;
@@ -727,50 +1025,123 @@ bool AudioRouteController::Redirect(DWORD processId, std::wstring& reason) {
 
     const std::wstring exePath = QueryProcessImagePath(processId);
 
+    // 同じウィンドウ／同じ exe の別ウィンドウは、同じグループを共有する。
+    auto existing = m_active.find(processId);
+    if (existing == m_active.end() && !exePath.empty()) {
+        for (auto const& pair : m_active) {
+            if (!pair.second->exePath.empty() && EqualsNoCase(pair.second->exePath, exePath)) {
+                existing = m_active.find(pair.first);
+                break;
+            }
+        }
+    }
+    if (existing != m_active.end()) {
+        // 後から増えた子プロセス（音声サービス等）があれば取り込んでから数える。
+        AddNewProcesses(factory, *existing->second, processId);
+        ++existing->second->refCount;
+        m_active[processId] = existing->second;
+        return true;
+    }
+
+    // 対象＋同じ exe の子孫プロセス（実際に音を出している子プロセスを含む）
+    const std::vector<DWORD> processIds = CollectRedirectProcessIds(processId, exePath);
+
     // 前回の終了時に戻せずに残った記録があれば、そちらを「元の出力先」として使う
-    // （CABLE Input を元の値として覚えてしまい、OFF にしても戻らなくなるのを防ぐ）。
-    Endpoints original;
-    const PendingRecord* pending = FindPending(exePath);
-    if (pending) {
-        original = pending->original;
-        RouteLog(L"前回の記録から元の出力先を使います: %s", FileNameOf(exePath).c_str());
-    } else if (!ReadEndpoints(factory, processId, original, reason)) {
-        RouteLog(L"元の出力先が分からないため、退避しません（pid=%lu）: %s",
-            static_cast<unsigned long>(processId), reason.c_str());
+    // （退避先を元の値として覚えてしまい、OFF にしても戻らなくなるのを防ぐ）。
+    const std::vector<PendingRecord> pending = PendingFor(exePath);
+    const bool hadPending = !pending.empty();
+    if (hadPending) {
+        RouteLog(L"前回の記録から元の出力先を使います: %s（%u 件）",
+            FileNameOf(exePath).c_str(), static_cast<unsigned>(pending.size()));
+    }
+
+    auto group = std::make_shared<ActiveRedirect>();
+    group->exePath = exePath;
+    for (size_t i = 0; i < processIds.size(); ++i) {
+        const DWORD targetPid = processIds[i];
+        Endpoints original;
+        if (i < pending.size()) {
+            original = pending[i].original;
+        } else {
+            std::wstring readError;
+            if (!ReadEndpoints(factory, targetPid, original, readError)) {
+                if (targetPid == processId) {
+                    reason = readError;
+                    RouteLog(L"元の出力先が分からないため、退避しません（pid=%lu）: %s",
+                        static_cast<unsigned long>(targetPid), reason.c_str());
+                    return false;
+                }
+                RouteLog(L"子プロセスの元の出力先が分からないため、その分は退避しません（pid=%lu）: %s",
+                    static_cast<unsigned long>(targetPid), readError.c_str());
+                continue;
+            }
+            if (hadPending && original.console == m_targetId &&
+                original.multimedia == m_targetId) {
+                // 前回の退避の残りを向いている分は、記録側の元の値を使う。
+                original = pending.front().original;
+            }
+        }
+        group->processes.push_back(ProcessRedirect{ targetPid, original });
+    }
+    if (group->processes.empty()) {
+        reason = L"退避できるプロセスがありませんでした";
         return false;
     }
 
-    // 途中で落ちても次回に戻せるように、先に控えを残す
-    const bool recorded = (!pending && !exePath.empty());
-    if (recorded) {
-        m_pending.push_back(PendingRecord{ exePath, original });
-        if (static_cast<int>(m_pending.size()) > kMaxPendingRecords) {
-            m_pending.erase(m_pending.begin());
+    // 途中で落ちても次回に戻せるように、先に控えを残す（プロセスごと）。
+    if (!exePath.empty()) {
+        std::vector<PendingRecord> records;
+        for (ProcessRedirect const& process : group->processes) {
+            records.push_back(PendingRecord{ exePath, process.original });
         }
+        ReplacePending(exePath, std::move(records));
         Save();
     }
 
-    Endpoints target;
-    target.console = m_targetId;
-    target.multimedia = m_targetId;
-
-    std::wstring error;
-    if (!ApplyEndpoints(factory, processId, target, error)) {
-        // 失敗したら元の設定に戻しておく（中途半端に片方の役割だけ変わらないように）
-        std::wstring ignored;
-        ApplyEndpoints(factory, processId, original, ignored);
-        if (recorded) {
+    std::vector<ProcessRedirect> failed;
+    const bool applied = ApplyGroupTarget(factory, *group, failed);
+    if (!applied) {
+        if (!exePath.empty() && !hadPending) {
             RemovePending(exePath);
             Save();
         }
-        reason = error;
+        reason = L"出力先を変更できませんでした（詳しくは [MCV/audio] のログ）";
         return false;
     }
+    if (!failed.empty()) {
+        // 成功した分だけをグループに残し、控えもその分だけにする。
+        std::vector<ProcessRedirect> succeeded;
+        for (ProcessRedirect const& process : group->processes) {
+            bool isFailed = false;
+            for (ProcessRedirect const& failure : failed) {
+                if (failure.processId == process.processId) {
+                    isFailed = true;
+                    break;
+                }
+            }
+            if (!isFailed) {
+                succeeded.push_back(process);
+            }
+        }
+        group->processes = succeeded;
+        if (!exePath.empty()) {
+            std::vector<PendingRecord> records;
+            for (ProcessRedirect const& process : group->processes) {
+                records.push_back(PendingRecord{ exePath, process.original });
+            }
+            ReplacePending(exePath, std::move(records));
+            Save();
+        }
+        RouteLog(L"一部のプロセスだけ出力先を退避できませんでした（%u / %u 件）",
+            static_cast<unsigned>(failed.size()),
+            static_cast<unsigned>(failed.size() + group->processes.size()));
+    }
 
-    m_active[processId] = ActiveRedirect{ exePath, original, 1 };
-    RouteLog(L"アプリの出力先を退避しました: %s（pid=%lu）→ %s",
+    m_active[processId] = group;
+    RouteLog(L"アプリの出力先を退避しました: %s（pid=%lu ほか全 %u プロセス）→ %s",
         FileNameOf(exePath).empty() ? L"(不明)" : FileNameOf(exePath).c_str(),
-        static_cast<unsigned long>(processId), m_targetName.c_str());
+        static_cast<unsigned long>(processId),
+        static_cast<unsigned>(group->processes.size()), m_targetName.c_str());
     return true;
 }
 
@@ -779,25 +1150,43 @@ void AudioRouteController::Restore(DWORD processId) {
     if (it == m_active.end()) {
         return;
     }
-    if (it->second.refCount > 1) {
-        --it->second.refCount;
+    std::shared_ptr<ActiveRedirect> group = it->second;
+    m_active.erase(it);
+    if (group->refCount > 1) {
+        --group->refCount;
         return;
     }
 
     void* factory = EnsureFactory();
-    std::wstring error;
-    const bool restored = factory && ApplyEndpoints(factory, processId, it->second.original, error);
+    std::vector<ProcessRedirect> failed;
+    const bool restored = factory && RestoreGroup(factory, *group, failed);
+    // 同じグループを共有していた別ウィンドウ分の印も消す。
+    for (auto alias = m_active.begin(); alias != m_active.end();) {
+        if (alias->second == group) {
+            alias = m_active.erase(alias);
+        } else {
+            ++alias;
+        }
+    }
     if (restored) {
-        RouteLog(L"アプリの出力先を元に戻しました: pid=%lu", static_cast<unsigned long>(processId));
-        if (!it->second.exePath.empty()) {
-            RemovePending(it->second.exePath);
+        RouteLog(L"アプリの出力先を元に戻しました: %s（全 %u プロセス）",
+            group->exePath.empty() ? L"(不明)" : FileNameOf(group->exePath).c_str(),
+            static_cast<unsigned>(group->processes.size()));
+        if (!group->exePath.empty()) {
+            RemovePending(group->exePath);
         }
     } else {
-        // 戻せなかった: 控えを残したままにして、次の起動やメニューから戻せるようにする
-        RouteLog(L"アプリの出力先を元に戻せませんでした（pid=%lu）。控えは残します: %s",
-            static_cast<unsigned long>(processId), error.c_str());
+        // 戻せなかった分だけ控えを残し、次の起動やメニューから戻せるようにする。
+        RouteLog(L"アプリの出力先を元に戻せませんでした（%u プロセス）。控えは残します",
+            static_cast<unsigned>(failed.size()));
+        if (!group->exePath.empty() && !failed.empty()) {
+            std::vector<PendingRecord> records;
+            for (ProcessRedirect const& process : failed) {
+                records.push_back(PendingRecord{ group->exePath, process.original });
+            }
+            ReplacePending(group->exePath, std::move(records));
+        }
     }
-    m_active.erase(it);
     Save();
 }
 
@@ -811,50 +1200,98 @@ int AudioRouteController::RestoreAll(std::wstring& report) {
         return 0;
     }
 
-    // 1) この起動中に逃がした分
-    std::vector<DWORD> processIds;
-    processIds.reserve(m_active.size());
+    // 1) この起動中に逃がした分（グループごと）
+    std::vector<std::shared_ptr<ActiveRedirect>> groups;
     for (auto const& pair : m_active) {
-        processIds.push_back(pair.first);
-    }
-    for (DWORD processId : processIds) {
-        auto it = m_active.find(processId);
-        if (it == m_active.end()) {
-            continue;
+        bool seen = false;
+        for (auto const& group : groups) {
+            if (group == pair.second) {
+                seen = true;
+                break;
+            }
         }
-        std::wstring error;
-        if (ApplyEndpoints(factory, processId, it->second.original, error)) {
+        if (!seen) {
+            groups.push_back(pair.second);
+        }
+    }
+    m_active.clear();
+
+    std::vector<std::wstring> attemptedExePaths;
+    for (auto const& group : groups) {
+        if (!group->exePath.empty()) {
+            attemptedExePaths.push_back(group->exePath);
+        }
+        std::vector<ProcessRedirect> failed;
+        if (RestoreGroup(factory, *group, failed)) {
             ++restored;
-            RouteLog(L"アプリの出力先を元に戻しました: pid=%lu", static_cast<unsigned long>(processId));
+            RouteLog(L"アプリの出力先を元に戻しました: %s（全 %u プロセス）",
+                group->exePath.empty() ? L"(不明)" : FileNameOf(group->exePath).c_str(),
+                static_cast<unsigned>(group->processes.size()));
+            if (!group->exePath.empty()) {
+                RemovePending(group->exePath);
+            }
         } else {
             report += L"・" +
-                      (it->second.exePath.empty() ? std::wstring(L"(不明なアプリ)")
-                                                  : FileNameOf(it->second.exePath)) +
-                      L" を戻せませんでした（" + error + L"）\n";
+                      (group->exePath.empty() ? std::wstring(L"(不明なアプリ)")
+                                              : FileNameOf(group->exePath)) +
+                      L" を戻せませんでした（" + std::to_wstring(failed.size()) +
+                      L" プロセス分）\n";
+            if (!group->exePath.empty()) {
+                std::vector<PendingRecord> records;
+                for (ProcessRedirect const& process : failed) {
+                    records.push_back(PendingRecord{ group->exePath, process.original });
+                }
+                ReplacePending(group->exePath, std::move(records));
+            }
         }
-        m_active.erase(it);
     }
 
-    // 2) 前回の終了時に戻せなかった記録の分（その exe が動いていれば戻す）
-    for (size_t i = 0; i < m_pending.size();) {
-        const std::wstring path = m_pending[i].exePath;
-        const DWORD processId = FindProcessIdForImagePath(path);
-        if (processId == 0) {
-            report += L"・" + FileNameOf(path) + L" は起動していないため、次回に戻します\n";
-            ++i;
+    // 2) 前回の終了時に戻せなかった記録の分（その exe が動いていれば戻す）。
+    //    同じ exe の記録が複数ある場合は、別々のプロセスへ 1 件ずつ適用する。
+    std::vector<PendingRecord> remaining;
+    std::map<std::wstring, size_t> usedProcessCount;
+    std::map<std::wstring, std::vector<DWORD>> processIdsByExe;
+    for (PendingRecord const& record : m_pending) {
+        bool attempted = false;
+        for (std::wstring const& path : attemptedExePaths) {
+            if (EqualsNoCase(path, record.exePath)) {
+                attempted = true;
+                break;
+            }
+        }
+        if (attempted) {
+            remaining.push_back(record); // 1) で処理済み（失敗分は控えとして残す）
             continue;
         }
+        auto idsIt = processIdsByExe.find(record.exePath);
+        if (idsIt == processIdsByExe.end()) {
+            idsIt = processIdsByExe
+                        .emplace(record.exePath, FindProcessIdsForImagePath(record.exePath))
+                        .first;
+        }
+        const size_t index = usedProcessCount[record.exePath]++;
+        if (index >= idsIt->second.size()) {
+            if (index == 0) {
+                report += L"・" + FileNameOf(record.exePath) +
+                          L" は起動していないため、次回に戻します\n";
+            }
+            remaining.push_back(record);
+            continue;
+        }
+        const DWORD targetPid = idsIt->second[index];
         std::wstring error;
-        if (ApplyEndpoints(factory, processId, m_pending[i].original, error)) {
+        if (ApplyEndpoints(factory, targetPid, record.original, error)) {
             ++restored;
             RouteLog(L"前回の記録から出力先を元に戻しました: %s（pid=%lu）",
-                FileNameOf(path).c_str(), static_cast<unsigned long>(processId));
-            m_pending.erase(m_pending.begin() + static_cast<std::ptrdiff_t>(i));
-            continue;
+                FileNameOf(record.exePath).c_str(),
+                static_cast<unsigned long>(targetPid));
+        } else {
+            report += L"・" + FileNameOf(record.exePath) + L" を戻せませんでした（" +
+                      error + L"）\n";
+            remaining.push_back(record);
         }
-        report += L"・" + FileNameOf(path) + L" を戻せませんでした（" + error + L"）\n";
-        ++i;
     }
+    m_pending = std::move(remaining);
 
     Save();
     return restored;
@@ -862,6 +1299,25 @@ int AudioRouteController::RestoreAll(std::wstring& report) {
 
 bool AudioRouteController::IsRedirected(DWORD processId) const {
     return m_active.find(processId) != m_active.end();
+}
+
+int AudioRouteController::ActiveCount() const {
+    int count = 0;
+    std::vector<ActiveRedirect const*> seen;
+    for (auto const& pair : m_active) {
+        bool known = false;
+        for (ActiveRedirect const* group : seen) {
+            if (group == pair.second.get()) {
+                known = true;
+                break;
+            }
+        }
+        if (!known) {
+            seen.push_back(pair.second.get());
+            ++count;
+        }
+    }
+    return count;
 }
 
 bool AudioRouteController::IsAvailable() {
@@ -966,7 +1422,7 @@ bool AudioRouteController::Save() const {
             m_pending[i].original.multimedia.c_str(), m_settingsPath.c_str());
     }
     // 減った分の古い項目を消す
-    for (size_t i = m_pending.size(); i < m_pending.size() + kMaxPendingRecords; ++i) {
+    for (size_t i = m_pending.size(); i < static_cast<size_t>(kMaxPendingRecords); ++i) {
         const std::wstring keyBase = L"item" + std::to_wstring(i);
         WritePrivateProfileStringW(kPendingSection, (keyBase + L".path").c_str(), nullptr, m_settingsPath.c_str());
         WritePrivateProfileStringW(kPendingSection, (keyBase + L".console").c_str(), nullptr, m_settingsPath.c_str());
@@ -980,25 +1436,43 @@ void AudioRouteController::RemovePending(std::wstring const& exePath) {
     if (exePath.empty()) {
         return;
     }
-    for (size_t i = 0; i < m_pending.size(); ++i) {
-        if (EqualsNoCase(m_pending[i].exePath, exePath)) {
-            m_pending.erase(m_pending.begin() + static_cast<std::ptrdiff_t>(i));
-            return;
+    std::vector<PendingRecord> remaining;
+    for (PendingRecord const& record : m_pending) {
+        if (!EqualsNoCase(record.exePath, exePath)) {
+            remaining.push_back(record);
         }
     }
+    m_pending = std::move(remaining);
 }
 
-AudioRouteController::PendingRecord const* AudioRouteController::FindPending(
+std::vector<AudioRouteController::PendingRecord> AudioRouteController::PendingFor(
     std::wstring const& exePath) const {
+    std::vector<PendingRecord> records;
     if (exePath.empty()) {
-        return nullptr;
+        return records;
     }
     for (PendingRecord const& record : m_pending) {
         if (EqualsNoCase(record.exePath, exePath)) {
-            return &record;
+            records.push_back(record);
         }
     }
-    return nullptr;
+    return records;
+}
+
+void AudioRouteController::ReplacePending(
+    std::wstring const& exePath, std::vector<PendingRecord> records) {
+    if (exePath.empty()) {
+        return;
+    }
+    RemovePending(exePath);
+    for (PendingRecord& record : records) {
+        m_pending.push_back(std::move(record));
+    }
+    while (static_cast<int>(m_pending.size()) > kMaxPendingRecords) {
+        RouteLog(L"戻せていない記録が上限を超えたため、古い記録を捨てます: %s",
+            FileNameOf(m_pending.front().exePath).c_str());
+        m_pending.erase(m_pending.begin());
+    }
 }
 
 } // namespace mcv

@@ -3840,7 +3840,7 @@ void App::RouteSourceAudioOutput(SourceItem& item, bool quiet) {
         item.audioRoutedProcessId = processId;
         // 復元記録が上限に近づくと、古い記録が押し出されて消えることがある。
         // 上限そのものは AudioRoute 側の管理なので、ここではログで気づけるようにだけする。
-        if (m_audioRoute.PendingRecordCount() >= 16) {
+        if (m_audioRoute.PendingRecordCount() >= m_audioRoute.PendingRecordLimit()) {
             OutputDebugStringW(
                 L"[MCV/audio] 出力先の復元記録が上限付近です。古い記録が消える可能性があります。\n");
         }
